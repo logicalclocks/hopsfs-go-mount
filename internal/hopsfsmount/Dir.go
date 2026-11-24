@@ -133,6 +133,10 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 		logger.Warn("Failed to list DFS directory", logger.Fields{Operation: ReadDir, Path: absolutePath, Error: err})
 		return nil, err
 	}
+	// Counted from the end of the listing, so the stats that follow it (ls -l,
+	// du) find every entry's attributes valid however long the listing took.
+	// A node the listing makes and the kernel never looks up is dropped then.
+	listingExpires := dir.FileSystem.Clock.Now().Add(CacheListingAttrsDuration)
 
 	entries := make([]fuse.Dirent, 0, len(allAttrs))
 	for _, a := range allAttrs {
@@ -142,6 +146,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 				Name:  a.Name,
 				Type:  a.FuseNodeType(),
 			})
+			a.Expires = listingExpires
 			dir.addOrUpdateChild(dir, a.Name, a, true)
 		}
 	}

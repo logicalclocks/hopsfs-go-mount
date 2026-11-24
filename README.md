@@ -17,6 +17,8 @@ Options:
         Comma-separated list of allowed path prefixes on the remote file system, if specified the mount point will expose access to those prefixes only. Every directory between -srcDir and a prefix must itself be allowed, or the prefix cannot be reached; allowing a directory exposes everything under it (default "*")
   -cacheAttrsTimeSecs int
         Cache INodes' Attrs. Set to 0 to disable caching INode attrs. (default 5)
+  -cacheListingAttrsSecs int
+        Seconds the attributes from a directory listing stay cached, counted from the end of the listing. Attributes from a stat keep cacheAttrsTimeSecs. The value of cacheAttrsTimeSecs gives the behaviour before this flag; 0 keeps none, so each entry's first stat after a listing goes to the namenode. (default 60)
   -clientCertificate string
         Client certificate location (default "/srv/hops/super_crypto/hdfs/hdfs_certificate_bundle.pem")
   -clientKey string
@@ -52,7 +54,7 @@ Options:
   -logLevel string
         logs to be printed. error, warn, info, debug, trace (default "info")
   -maxUnreferencedNodes int
-        Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up (default 400000)
+        Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheListingAttrsSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up (default 400000)
   -maxReadaheadBytes int
         Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served (default 65536)
   -numConnections int
@@ -158,8 +160,8 @@ already holds keep working. The mount accepts new entries again once the live
 heap is back below `-evictNodesMemoryPercent`.
 
 Entries of a directory listing that no program has looked up yet are kept
-for `-cacheAttrsTimeSecs`, at most `-maxUnreferencedNodes` (400000) of them,
-about 240 MB when all are in use.
+for `-cacheListingAttrsSecs` (60), at most `-maxUnreferencedNodes` (400000)
+of them, about 240 MB when all are in use.
 
 Every minute the mount logs its node counts at INFO:
 
