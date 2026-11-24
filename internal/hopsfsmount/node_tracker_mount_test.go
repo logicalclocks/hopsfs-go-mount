@@ -22,7 +22,9 @@ import (
 // HopsFS. The worker's goroutines are not started: the test runs its two jobs
 // itself, against the kernel's real answers.
 func TestWorkerAgainstTheKernel(t *testing.T) {
-	const files = 50
+	// More entries than one read of os.ReadDir holds, so the listing below
+	// has reads READDIRPLUS does not answer.
+	const files = 500
 	mockCtrl := gomock.NewController(t)
 	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
 	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
@@ -75,21 +77,27 @@ func TestWorkerAgainstTheKernel(t *testing.T) {
 		}
 	}
 
-	// A listing makes nodes the kernel does not hold, and they expire.
+	// A listing makes a node for every entry. READDIRPLUS hands those of its
+	// first read to the kernel; a program reading names only gets the rest
+	// without attributes, so the kernel does not hold their nodes, and they
+	// expire.
 	entries, err := os.ReadDir(filepath.Join(mnt.Dir, "listed"))
 	require.Nil(t, err)
 	assert.Len(t, entries, files)
-	unreferenced, _ := counts()
-	assert.Equal(t, files, unreferenced)
+	unreferenced, linked := counts()
+	assert.Equal(t, files, unreferenced+linked)
+	assert.Greater(t, linked, 0)
+	assert.Greater(t, unreferenced, 0)
 	tick(time.Now().Add(time.Hour))
-	unreferenced, _ = counts()
+	unreferenced, heldFiles := counts()
 	assert.Equal(t, 0, unreferenced)
+	assert.Equal(t, linked, heldFiles)
 	statAll("listed")
 
 	// Above the eviction mark the kernel is asked for the files it holds. It
 	// answers with FORGET, and the worker then detaches the nodes.
 	statAll("held")
-	_, heldFiles := counts()
+	_, heldFiles = counts()
 	assert.Equal(t, 2*files, heldFiles)
 	heapLive.Store(70)
 	deadline := time.Now().Add(30 * time.Second)

@@ -134,7 +134,9 @@ Memory
 The mount keeps one node in memory for every file and directory the kernel
 holds, and the kernel holds everything a program has looked up until the
 kernel itself runs short of memory. That memory is charged to the container
-of the program, so the mount's own container can run out first.
+of the program, so the mount's own container can run out first. A directory
+listing also hands the kernel the entries of its first read, and those of
+every read after a program looked an entry up, as `ls -l` does.
 
 At start the mount reads its container's memory limit and sets the Go soft
 memory limit to 65% of it. `GOMEMLIMIT` in the environment overrides this.

@@ -251,6 +251,7 @@ func GetMountOptions(ro bool) []fuse.MountOption {
 	mountOptions := []fuse.MountOption{fuse.FSName("hopsfs"),
 		fuse.Subtype("hopsfs"),
 		fuse.MaxReadahead(uint32(MaxReadaheadBytes)),
+		fuse.ReaddirPlus(),
 	}
 
 	if EnableDefaultPermissions {
