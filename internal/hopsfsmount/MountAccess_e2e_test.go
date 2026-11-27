@@ -9,10 +9,20 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/ugcache"
 )
+
+// setForTest sets *v to value until the test ends.
+func setForTest[T any](t testing.TB, v *T, value T) {
+	t.Helper()
+	previous := *v
+	*v = value
+	t.Cleanup(func() { *v = previous })
+}
 
 func writeBackendFile(t testing.TB, accessor HdfsAccessor, path, content string, mode os.FileMode) {
 	t.Helper()
@@ -60,5 +70,45 @@ func TestMountRefusesPathChangesOutsideAllowedPrefixes(t *testing.T) {
 		assert.NoError(t, os.Rename(filepath.Join(mnt, "allowed", "file"), filepath.Join(mnt, "allowed", "child", "file")))
 		_, err = backend.Stat(base + "/allowed/child/file")
 		assert.NoError(t, err)
+	})
+}
+
+// The mount point shows the mode, owner and group the mount maps from the
+// mounted directory, and follows a chmod and a chown of it in HopsFS once the
+// attrs expire.
+func TestMountRootShowsTheMountedDirectory(t *testing.T) {
+	setForTest(t, &CacheAttrsTimeDuration, time.Second)
+	// Owners with no local account map to nobody, not to the daemon's own uid.
+	setForTest(t, &ugcache.FallBackUID, 65534)
+	setForTest(t, &ugcache.FallBackGID, 65534)
+	backend := connectBackend(t)
+	base := uniqueBackendBase("root")
+	ensureBackendDir(t, backend, base, base)
+	require.NoError(t, backend.Chmod(base, 0751))
+
+	matchesBackend := func(mnt string) {
+		t.Helper()
+		want, err := backend.Stat(base)
+		require.NoError(t, err)
+		fi, err := os.Stat(mnt)
+		require.NoError(t, err)
+		st := fi.Sys().(*syscall.Stat_t)
+		assert.Equal(t, want.Mode.Perm(), fi.Mode().Perm())
+		assert.Equal(t, want.Uid, st.Uid)
+		assert.Equal(t, want.Gid, st.Gid)
+	}
+
+	withMount(t, base, DelaySyncUntilClose, func(mnt string, _ HdfsAccessor) {
+		matchesBackend(mnt)
+
+		before, err := backend.Stat(base)
+		require.NoError(t, err)
+		require.NoError(t, backend.Chmod(base, 0750))
+		require.NoError(t, backend.Chown(base, "daemon", "daemon"))
+		after, err := backend.Stat(base)
+		require.NoError(t, err)
+		require.NotEqual(t, before.Uid, after.Uid, "the chown must change the local owner")
+		time.Sleep(2 * CacheAttrsTimeDuration)
+		matchesBackend(mnt)
 	})
 }
