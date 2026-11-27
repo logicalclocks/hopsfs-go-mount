@@ -19,13 +19,18 @@ import (
 // mountForTest mounts filesys at a temporary directory and disables FUSE
 // polling on it before returning; the caller closes the mount. Tests mount only
 // through it: a file polled through a mount before disablePolling ran can
-// deadlock the test binary (HOPSFS-471).
-func mountForTest(t testing.TB, filesys fs.FS, options ...fuse.MountOption) (*fstestutil.Mount, error) {
+// deadlock the test binary (HOPSFS-471). pollDir, relative to the mount point,
+// is where disablePolling creates its file, so the mount must allow a create
+// there; a mount where it fails is closed and the error returned.
+func mountForTest(t testing.TB, filesys fs.FS, pollDir string, options ...fuse.MountOption) (*fstestutil.Mount, error) {
 	mnt, err := fstestutil.MountedT(t, filesys, nil, options...)
 	if err != nil {
 		return nil, err
 	}
-	disablePolling(mnt.Dir)
+	if err := disablePolling(filepath.Join(mnt.Dir, pollDir)); err != nil {
+		mnt.Close()
+		return nil, err
+	}
 	return mnt, nil
 }
 
@@ -62,7 +67,7 @@ func (f *gcPollFile) Poll(ctx context.Context, req *fuse.PollRequest, resp *fuse
 
 func TestDisablePollingSurvivesGCInPoll(t *testing.T) {
 	file := &gcPollFile{}
-	mnt, err := mountForTest(t, gcPollRoot{file})
+	mnt, err := mountForTest(t, gcPollRoot{file}, ".")
 	if err != nil {
 		t.Fatal(err)
 	}

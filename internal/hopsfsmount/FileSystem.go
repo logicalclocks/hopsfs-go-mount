@@ -5,8 +5,10 @@ package hopsfsmount
 
 import (
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"bazil.org/fuse"
@@ -50,6 +52,10 @@ var _ fs.FSStatfser = (*FileSystem)(nil)
 
 // Creates an instance of mountable file system
 func NewFileSystem(hdfsAccessors []HdfsAccessor, srcDir string, allowedPrefixes []string, readOnly bool, delaySyncUntilClose bool, retryPolicy *RetryPolicy, clock Clock, opts ...FileSystemOption) (*FileSystem, error) {
+	allowedPrefixes, err := normalizeAllowedPrefixes(allowedPrefixes)
+	if err != nil {
+		return nil, err
+	}
 	filesystem := &FileSystem{
 		HdfsAccessors:       hdfsAccessors,
 		Mounted:             false,
@@ -164,6 +170,40 @@ func (filesystem *FileSystem) IsPathAllowed(candidate string) bool {
 		}
 	}
 	return false
+}
+
+// checkPathChangeAllowed returns EPERM when a mkdir, create or remove targets a path
+// outside the allowed prefixes, or a rename moves from or to one. Callers run it
+// before any backend call (HOPSFS-432).
+func (filesystem *FileSystem) checkPathChangeAllowed(operation, candidate string) error {
+	if filesystem.IsPathAllowed(candidate) {
+		return nil
+	}
+	logger.Warn("Rejected path change outside the allowed prefixes", logger.Fields{Operation: operation, Path: candidate})
+	return syscall.EPERM
+}
+
+// normalizeAllowedPrefixes trims whitespace and one leading and one trailing slash from
+// each prefix, skips blank entries and keeps "*" as is. It rejects an entry that names the
+// root or a directory above it ("/", ".", "..", "../x"), still starts with a slash after
+// the trim, or that path.Clean would change, so a prefix is never silently rewritten into
+// a different one.
+func normalizeAllowedPrefixes(prefixes []string) ([]string, error) {
+	normalized := make([]string, 0, len(prefixes))
+	for _, raw := range prefixes {
+		prefix := strings.TrimSpace(raw)
+		if prefix == "" {
+			continue
+		}
+		if prefix != "*" {
+			prefix = strings.TrimPrefix(strings.TrimSuffix(prefix, "/"), "/")
+			if prefix == "" || strings.HasPrefix(prefix, "/") || prefix == "." || prefix == ".." || strings.HasPrefix(prefix, "../") || path.Clean(prefix) != prefix {
+				return nil, fmt.Errorf("invalid allowed prefix %q", raw)
+			}
+		}
+		normalized = append(normalized, prefix)
+	}
+	return normalized, nil
 }
 
 // Register a file to be closed on Unmount()
