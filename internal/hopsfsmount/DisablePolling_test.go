@@ -16,6 +16,19 @@ import (
 	"bazil.org/fuse/fs/fstestutil"
 )
 
+// mountForTest mounts filesys at a temporary directory and disables FUSE
+// polling on it before returning; the caller closes the mount. Tests mount only
+// through it: a file polled through a mount before disablePolling ran can
+// deadlock the test binary (HOPSFS-471).
+func mountForTest(t testing.TB, filesys fs.FS, options ...fuse.MountOption) (*fstestutil.Mount, error) {
+	mnt, err := fstestutil.MountedT(t, filesys, nil, options...)
+	if err != nil {
+		return nil, err
+	}
+	disablePolling(mnt.Dir)
+	return mnt, nil
+}
+
 // gcPollRoot serves one gcPollFile under every name.
 type gcPollRoot struct{ file *gcPollFile }
 
@@ -49,15 +62,14 @@ func (f *gcPollFile) Poll(ctx context.Context, req *fuse.PollRequest, resp *fuse
 
 func TestDisablePollingSurvivesGCInPoll(t *testing.T) {
 	file := &gcPollFile{}
-	mnt, err := fstestutil.MountedT(t, gcPollRoot{file}, nil)
+	mnt, err := mountForTest(t, gcPollRoot{file})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer mnt.Close()
 
-	disablePolling(mnt.Dir)
 	if n := file.polls.Load(); n != 1 {
-		t.Fatalf("disablePolling sent %d POLLs, want 1", n)
+		t.Fatalf("mountForTest sent %d POLLs, want 1", n)
 	}
 
 	// os.Open polls through the netpoller; the kernel must answer it from the
@@ -68,6 +80,6 @@ func TestDisablePollingSurvivesGCInPoll(t *testing.T) {
 	}
 	f.Close()
 	if n := file.polls.Load(); n != 1 {
-		t.Fatalf("%d POLLs after disablePolling and an os.Open, want 1", n)
+		t.Fatalf("%d POLLs after mountForTest and an os.Open, want 1", n)
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"bazil.org/fuse/fs/fstestutil"
 	"golang.org/x/sys/unix"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/ugcache"
@@ -1102,16 +1101,13 @@ func withMount(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mn
 	}
 
 	mountOptions := GetMountOptions(false)
-	mnt, err := fstestutil.MountedT(t, fileSystem, nil, mountOptions...)
+	mnt, err := mountForTest(t, fileSystem, mountOptions...)
 	if err != nil {
 		t.Fatal(fmt.Sprintf("Unable to mount fs: Error %v", err), nil)
 
 	}
 	defer mnt.Close()
 	logger.Info(fmt.Sprintf("Connected to HopsFS. Mount point is %s", mnt.Dir), nil)
-
-	//disable polling
-	disablePolling(mnt.Dir)
 
 	fn(mnt.Dir, hdfsAccessor)
 }
