@@ -115,30 +115,20 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 
 	isDir := attrs.Mode&os.ModeDir != 0
 	if node, ok := dir.children[name]; ok {
-		var tn *trackedNode
-		reusable := false
 		switch n := node.(type) {
 		case *DirINode:
-			tn, reusable = &n.trackedNode, isDir
-			if reusable && !tn.is(nodeDead) {
+			if isDir && !n.is(nodeDead) {
 				n.Attrs = attrs
+				return node
 			}
 		case *FileINode:
-			tn, reusable = &n.trackedNode, !isDir
-			if reusable && !tn.is(nodeDead) {
+			if !isDir && !n.is(nodeDead) {
 				n.Attrs = attrs
+				return node
 			}
-		}
-		if reusable && !tn.is(nodeDead) {
-			if listed {
-				tracker.relisted(tn, attrs.Expires)
-			} else {
-				tracker.claim(tn)
-			}
-			return node
 		}
 		dir.deleteChildLocked(name)
-		if tn != nil {
+		if tn := trackedOf(node); tn != nil {
 			tracker.retire(tn)
 		}
 	}

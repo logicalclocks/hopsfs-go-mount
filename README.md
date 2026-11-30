@@ -51,8 +51,6 @@ Options:
         Log file path. By default the log is written to console
   -logLevel string
         logs to be printed. error, warn, info, debug, trace (default "info")
-  -maxUnreferencedNodes int
-        Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs. Entries listed beyond this get no node and cost one backend call when looked up (default 100000)
   -maxReadaheadBytes int
         Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served (default 65536)
   -numConnections int
@@ -156,12 +154,12 @@ already holds keep working. The mount accepts new entries again once the live
 heap is back below `-evictNodesMemoryPercent`.
 
 Entries of a directory listing that no program has looked up yet are kept
-for `-cacheAttrsTimeSecs`, at most `-maxUnreferencedNodes` of them.
+for `-cacheAttrsTimeSecs`, at most 100000 of them.
 
 Every minute the mount logs its node counts at INFO:
 
 ```
-Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false refusing=false listed=5210 listedUsed=4100 listedExpired=1110 listedSkipped=0 refused=0 forgotten=3020 fileEvictions=0 outOfMemory=0
+Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false refusing=false refused=0 forgotten=3020 fileEvictions=0 outOfMemory=0
 ```
 
 Virtual Directories

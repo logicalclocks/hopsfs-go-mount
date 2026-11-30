@@ -94,7 +94,6 @@ func TestNodeTheKernelHoldsOutlivesItsAttributes(t *testing.T) {
 	f := newTrackerFixture(t)
 	node := f.listed(f.root, "a").(*FileINode)
 	assert.True(t, node.Register())
-	assert.Equal(t, int64(1), f.tracker.stats.listedUsed.Load())
 
 	f.clock.NotifyTimeElapsed(time.Hour)
 	f.pass()
@@ -137,20 +136,8 @@ func TestListingStopsCreatingNodesAtTheCap(t *testing.T) {
 	assert.NotNil(t, f.listed(f.root, "b"))
 	assert.Nil(t, f.listed(f.root, "c"))
 	assert.Nil(t, f.root.getChildInode("test", "c"))
-	assert.Equal(t, int64(1), f.tracker.stats.listedSkipped.Load())
 
-	assert.NotNil(t, f.listed(f.root, "a"), "an entry that already has a node is refreshed, not refused")
-}
-
-func TestNodeHandedOutByARequestIsNotDroppedOnExpiry(t *testing.T) {
-	f := newTrackerFixture(t)
-	node := f.listed(f.root, "a")
-	assert.Equal(t, node, f.root.addOrUpdateChildInodeAttrs("test", "a", Attrs{Name: "a", Mode: 0644}))
-
-	f.clock.NotifyTimeElapsed(time.Hour)
-	f.pass()
-	assert.Equal(t, node, f.root.getChildInode("test", "a"))
-	assert.True(t, node.(*FileINode).Register())
+	assert.NotNil(t, f.listed(f.root, "a"), "an entry that already has a node keeps it")
 }
 
 func TestTypeChangeReplacesTheNode(t *testing.T) {
@@ -352,24 +339,4 @@ func TestCgroupMemoryLimit(t *testing.T) {
 
 	_, ok = cgroupMemoryLimit(missing, write("v1unlimited", "9223372036854771712\n"))
 	assert.False(t, ok)
-}
-
-// A listing of a directory at the namenode's entry limit, with no backend.
-func BenchmarkListedNodes(b *testing.B) {
-	const entries = 131072
-	clock := &MockClock{}
-	attrs := make([]Attrs, entries)
-	for i := range attrs {
-		attrs[i] = Attrs{Name: fmt.Sprintf("part-%06d.parquet", i), Mode: 0644, Expires: clock.Now().Add(CacheAttrsTimeDuration)}
-	}
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		fileSystem, _ := NewFileSystem(nil, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(clock), clock)
-		fileSystem.tracker.maxUnreferenced = entries
-		rootNode, _ := fileSystem.Root()
-		root := rootNode.(*DirINode)
-		for _, a := range attrs {
-			root.addOrUpdateChild(root, a.Name, a, true)
-		}
-	}
 }

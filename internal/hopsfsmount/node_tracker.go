@@ -34,6 +34,11 @@ const (
 )
 
 const (
+	// Most nodes kept for directory entries that were listed but not looked up
+	// yet. Entries listed beyond this get no node and cost one backend call
+	// when they are looked up.
+	maxUnreferencedNodes = 100000
+
 	// Files the kernel is asked to drop per pass under memory pressure. The
 	// kernel takes the directory's lock for each one, so a pass can take
 	// several seconds when the directory is being walked.
@@ -133,10 +138,6 @@ func (l *nodeList) remove(tn *trackedNode) {
 }
 
 type trackerStats struct {
-	listed        atomic.Int64 // nodes created from listings
-	listedUsed    atomic.Int64 // of those, looked up before they expired
-	listedExpired atomic.Int64
-	listedSkipped atomic.Int64 // listed entries that got no node: cap reached
 	refused       atomic.Int64 // dead nodes refused to the kernel
 	forgotten     atomic.Int64
 	fileEvictions atomic.Int64
@@ -178,7 +179,7 @@ type nodeTracker struct {
 func newNodeTracker(clock Clock) *nodeTracker {
 	return &nodeTracker{
 		clock:           clock,
-		maxUnreferenced: MaxUnreferencedNodes,
+		maxUnreferenced: maxUnreferencedNodes,
 		evictPercent:    uint64(EvictNodesMemoryPercent),
 		refusePercent:   uint64(RefuseNodesMemoryPercent),
 		heapLive:        heapLiveBytes,
@@ -212,37 +213,12 @@ func (t *nodeTracker) addListed(tn *trackedNode, expires time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.unreferenced.len >= t.maxUnreferenced {
-		t.stats.listedSkipped.Add(1)
 		return false
 	}
 	tn.state.Store(int32(nodeUnreferenced))
 	tn.expires = expires
 	t.unreferenced.pushBack(tn)
-	t.stats.listed.Add(1)
 	return true
-}
-
-// relisted gives an unreferenced node the lifetime of the listing that just
-// saw it again.
-func (t *nodeTracker) relisted(tn *trackedNode, expires time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if tn.is(nodeUnreferenced) {
-		t.unreferenced.remove(tn)
-		tn.expires = expires
-		t.unreferenced.pushBack(tn)
-	}
-}
-
-// claim takes an unreferenced node off its list because a request is about to
-// hand it to the kernel, so the worker cannot drop it in between.
-func (t *nodeTracker) claim(tn *trackedNode) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if tn.is(nodeUnreferenced) {
-		t.unreferenced.remove(tn)
-		tn.state.Store(int32(nodeNew))
-	}
 }
 
 // retire marks a node that was taken out of its parent's map as dead, unless
@@ -268,7 +244,6 @@ func (t *nodeTracker) register(tn *trackedNode, isDir bool) bool {
 		return false
 	case nodeUnreferenced:
 		t.unreferenced.remove(tn)
-		t.stats.listedUsed.Add(1)
 	}
 	tn.state.Store(int32(nodeReferenced))
 	if isDir {
@@ -331,7 +306,6 @@ func (t *nodeTracker) pass(now time.Time) {
 		t.unreferenced.remove(tn)
 		tn.state.Store(int32(nodeDead))
 		t.dead = append(t.dead, tn)
-		t.stats.listedExpired.Add(1)
 	}
 	detachments := make([]detachment, 0, len(t.dead))
 	for _, tn := range t.dead {
@@ -427,9 +401,7 @@ func (t *nodeTracker) logStats() {
 	t.mu.Unlock()
 	s := &t.stats
 	logger.Info(fmt.Sprintf("Nodes: unreferenced=%d files=%d dirs=%d heapLive=%d heapLimit=%d evicting=%v refusing=%v "+
-		"listed=%d listedUsed=%d listedExpired=%d listedSkipped=%d refused=%d forgotten=%d "+
-		"fileEvictions=%d outOfMemory=%d",
+		"refused=%d forgotten=%d fileEvictions=%d outOfMemory=%d",
 		unreferenced, files, dirs, t.heapLive(), t.heapLimit(), t.evicting.Load(), t.refusing.Load(),
-		s.listed.Load(), s.listedUsed.Load(), s.listedExpired.Load(), s.listedSkipped.Load(), s.refused.Load(), s.forgotten.Load(),
-		s.fileEvictions.Load(), s.outOfMemory.Load()), nil)
+		s.refused.Load(), s.forgotten.Load(), s.fileEvictions.Load(), s.outOfMemory.Load()), nil)
 }

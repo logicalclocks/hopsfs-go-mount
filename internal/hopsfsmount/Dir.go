@@ -137,11 +137,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 				Name:  a.Name,
 				Type:  a.FuseNodeType(),
 			})
-			// A node made here is only of use until its attributes expire,
-			// so none is made when they are not cached at all.
-			if CacheAttrsTimeDuration > 0 {
-				dir.addOrUpdateChild(dir, a.Name, a, true)
-			}
+			dir.addOrUpdateChild(dir, a.Name, a, true)
 		}
 	}
 
