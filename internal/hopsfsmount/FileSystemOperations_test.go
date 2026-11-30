@@ -1195,43 +1195,29 @@ func rmDir(t testing.TB, dir string) error {
 // file system does not support polling and there is no
 // need to send furter polling request.
 // See HOPSFS-5 for more details
+//
+// Open and poll only through unix.Open and unix.Poll. os file APIs and
+// unix.EpollCtl reach the kernel without telling the Go runtime, and if the
+// goroutine answering their FUSE_POLL starts a GC, the GC waits forever for
+// the thread waiting on that answer (HOPSFS-471).
 func disablePolling(rootDir string) {
 
 	r := rand.New(rand.NewSource(int64(time.Now().Local().Nanosecond())))
 	filePath := fmt.Sprintf("%s/__file_to_diable_polling__%d__", rootDir, r.Int())
-	file, err := os.Create(filePath)
+	fd, err := unix.Open(filePath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		logger.Error(fmt.Sprintf("Error opening file: %v", err), nil)
 		return
 	}
 	defer os.Remove(filePath)
-	defer file.Close()
-
-	// Create an epoll instance
-	fd := int(file.Fd())
-	epollFd, err := unix.EpollCreate1(0)
-	if err != nil {
-		logger.Error(fmt.Sprintf("Error creating epoll instance: %v", err), nil)
-		return
-	}
-	defer unix.Close(epollFd)
-
-	// Add the file descriptor to the epoll instance
-	event := unix.EpollEvent{
-		Events: unix.EPOLLIN,
-		Fd:     int32(fd),
-	}
-	if err := unix.EpollCtl(epollFd, unix.EPOLL_CTL_ADD, fd, &event); err != nil {
-		logger.Error(fmt.Sprintf("Error adding file descriptor to epoll: %v", err), nil)
-		return
-	}
+	defer unix.Close(fd)
 
 	logger.Info(fmt.Sprintf("Polling file %s...\n", filePath), nil)
 
-	events := make([]unix.EpollEvent, 1)
-	n, err := unix.EpollWait(epollFd, events, 1000)
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 0)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error waiting for events: %v", err), nil)
+		logger.Error(fmt.Sprintf("Error polling file: %v", err), nil)
 		return
 	}
 
