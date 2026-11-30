@@ -23,12 +23,12 @@ Options:
         Client key location (default "/srv/hops/super_crypto/hdfs/hdfs_priv.pem")
   -delaySyncUntilClose
         Delay sync/flush operations until file close (default true)
-  -dirEvictionGraceSecs int
-        Under memory pressure the kernel is asked to forget a directory, with everything below it, once nothing in it was used for this many seconds. A process whose working directory is evicted gets ENOENT from getcwd. 0 turns directory eviction off; otherwise at least 60 (default 120)
   -enableDefaultPermissions
         Enable FUSE default_permissions option. If disabled, permissions are not checked by kernel and only checked on server side (default true)
   -enablePageCache
         Enable Linux Page Cache
+  -evictNodesMemoryPercent int
+        When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted (default 65)
   -fallBackGroup string
         Local group name if the DFS group is not found on the local file system (default "root")
   -fallBackUser string
@@ -61,6 +61,8 @@ Options:
         Connections added on demand, on top of numConnections, while every connection is busy; a request under a subtree operation keeps its connection busy for as long as the operation runs. An added connection stays open until the mount exits. 0 disables (default 20)
   -readOnly
         Enables mount with readonly
+  -refuseNodesMemoryPercent int
+        When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off (default 85)
   -retryMaxAttempts int
         Maxumum retry attempts for failed operations (default 10)
   -retryMaxDelay duration
@@ -136,21 +138,22 @@ At start the mount reads its container's memory limit and sets the Go soft
 memory limit to 65% of it. `GOMEMLIMIT` in the environment overrides this.
 Without a container limit and without `GOMEMLIMIT` nothing below applies.
 
-When the live heap passes 80% of the soft limit, the mount asks the kernel to
-give nodes up, once per second, until the live heap is below 60%:
+While the live heap is above `-evictNodesMemoryPercent` (65) of the soft
+limit, the mount asks the kernel to give up files that are not open, the
+oldest first, up to 4000 per second. A program that uses such a file again
+costs one more request to the namenode.
 
-1. The directory that has gone unused for longest, if that is at least
-   `-dirEvictionGraceSecs`. The mount takes the largest subtree around it
-   that is unused as a whole, and one request makes the kernel drop every
-   unused entry below it. Open files and the directories above them stay.
-2. If no directory has been unused for that long, the 1000 oldest files that
-   are not open.
+Directories are never given up this way: the kernel would also drop the
+directory's name, and a process whose working directory it is would get
+`ENOENT` from `getcwd()`. A directory node stays until the kernel forgets it
+on its own, so the number of directories the kernel holds at once is limited
+by the memory of the mount's container, at about 700 bytes each.
 
-Directory eviction has a cost. A process whose working directory is the
-evicted directory, or one below it, gets `ENOENT` from `getcwd()` until it
-changes into the directory again. Anything mounted on a path below the
-evicted directory is detached. `-dirEvictionGraceSecs 0` turns directory
-eviction off and leaves only step 2.
+If the live heap still passes `-refuseNodesMemoryPercent` (85), requests that
+need a new node fail with `ENOMEM`: a lookup of an entry the mount does not
+hold, a directory listing, create and mkdir. Open files and entries the mount
+already holds keep working. The mount accepts new entries again once the live
+heap is back below `-evictNodesMemoryPercent`.
 
 Entries of a directory listing that no program has looked up yet are kept
 for `-cacheAttrsTimeSecs`, at most `-maxUnreferencedNodes` of them.
@@ -158,7 +161,7 @@ for `-cacheAttrsTimeSecs`, at most `-maxUnreferencedNodes` of them.
 Every minute the mount logs its node counts at INFO:
 
 ```
-Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false listed=5210 listedUsed=4100 listedExpired=1110 listedSkipped=0 refused=0 forgotten=3020 evictionPasses=0 dirEvictions=0 fileEvictions=0
+Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false refusing=false listed=5210 listedUsed=4100 listedExpired=1110 listedSkipped=0 refused=0 forgotten=3020 fileEvictions=0 outOfMemory=0
 ```
 
 Virtual Directories

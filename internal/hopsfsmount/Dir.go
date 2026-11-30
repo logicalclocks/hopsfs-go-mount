@@ -55,7 +55,6 @@ func (dir *DirINode) AbsolutePathForChild(name string) string {
 func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	dir.lockMutex()
 	defer dir.unlockMutex()
-	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	if dir.Parent != nil && dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
 		_, err := parentStatInodeInHopsFS(dir.Parent, GetattrDir, dir.Attrs.Name, &dir.Attrs)
@@ -73,7 +72,6 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 func (dir *DirINode) Lookup(ctx context.Context, name string) (fs.Node, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
-	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	return dir.LookupInt(Lookup, name)
 }
@@ -100,6 +98,10 @@ func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 		return nil, syscall.ENOENT
 	}
 
+	if dir.FileSystem.tracker.refusesNewNodes() {
+		return nil, syscall.ENOMEM
+	}
+
 	var attrs Attrs
 	node, err := dir.statInodeInHopsFS(opName, name, &attrs)
 	if err != nil {
@@ -113,10 +115,13 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	dir.FileSystem.tracker.touch(&dir.baseDirNode)
-
 	absolutePath := dir.AbsolutePath()
 	logger.Info("Read directory", logger.Fields{Operation: ReadDir, Path: absolutePath})
+
+	// The listing itself is held in memory until the kernel has read it.
+	if dir.FileSystem.tracker.refusesNewNodes() {
+		return nil, syscall.ENOMEM
+	}
 
 	allAttrs, err := dir.FileSystem.getDFSConnector().ReadDir(absolutePath)
 	if err != nil {
@@ -154,9 +159,12 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
-	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	targetPath := dir.AbsolutePathForChild(req.Name)
+
+	if dir.FileSystem.tracker.refusesNewNodes() {
+		return nil, syscall.ENOMEM
+	}
 
 	// check user and group information first.
 	userName, err := getUserName(req.Uid)
@@ -198,11 +206,14 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (fs.Node, fs.Handle, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
-	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	req.Mode = ComputePermissions(req.Mode)
 	targetPath := dir.AbsolutePathForChild(req.Name)
 	logger.Info("Creating a new file", logger.Fields{Operation: Create, Path: targetPath, Mode: req.Mode, Flags: req.Flags})
+
+	if dir.FileSystem.tracker.refusesNewNodes() {
+		return nil, nil, syscall.ENOMEM
+	}
 
 	// first determine the usename and grup name for the new file
 	userName, err := getUserName(req.Uid)
@@ -493,5 +504,5 @@ func (dir *DirINode) Register() bool {
 }
 
 func (dir *DirINode) Unregister() {
-	dir.FileSystem.tracker.unregister(&dir.trackedNode)
+	dir.FileSystem.tracker.unregister(&dir.trackedNode, true)
 }

@@ -58,15 +58,10 @@ var NameNodeTCPUserTimeout time.Duration = 30 * time.Second
 var MaxReadaheadBytes int = 64 * 1024
 
 var MaxUnreferencedNodes int = 100000
-var DirEvictionGraceSecs int = 120
+var EvictNodesMemoryPercent int = 65
+var RefuseNodesMemoryPercent int = 85
 
 const maxReadaheadBytesLimit = 8 * 1024 * 1024
-
-// The FUSE library tells the kernel that a directory entry stays valid for
-// this long (entryValidTime in bazil.org/fuse/fs). Within it the kernel uses
-// a directory without asking the mount, so a shorter grace period would evict
-// directories that are in use.
-const minDirEvictionGraceSecs = 60
 
 func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.BoolVar(&LazyMount, "lazy", false, "Allows to mount HopsFS filesystem before HopsFS is available")
@@ -110,7 +105,8 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.IntVar(&MaxReadaheadBytes, "maxReadaheadBytes", 64*1024, "Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served")
 
 	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 100000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs. Entries listed beyond this get no node and cost one backend call when looked up")
-	flag.IntVar(&DirEvictionGraceSecs, "dirEvictionGraceSecs", 120, "Under memory pressure the kernel is asked to forget a directory, with everything below it, once nothing in it was used for this many seconds. A process whose working directory is evicted gets ENOENT from getcwd. 0 turns directory eviction off; otherwise at least 60")
+	flag.IntVar(&EvictNodesMemoryPercent, "evictNodesMemoryPercent", 65, "When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted")
+	flag.IntVar(&RefuseNodesMemoryPercent, "refuseNodesMemoryPercent", 85, "When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off")
 
 	flag.Usage = usage
 	flag.Parse()
@@ -151,7 +147,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 		log.Fatalf("Invalid config. maxUnreferencedNodes can not be negative")
 	}
 
-	if err := validateDirEvictionGraceSecs(DirEvictionGraceSecs); err != nil {
+	if err := validateNodesMemoryPercents(EvictNodesMemoryPercent, RefuseNodesMemoryPercent); err != nil {
 		log.Fatalf("Invalid config. %v", err)
 	}
 
@@ -276,9 +272,9 @@ func validateMaxReadaheadBytes(bytes int) error {
 	return nil
 }
 
-func validateDirEvictionGraceSecs(secs int) error {
-	if secs != 0 && secs < minDirEvictionGraceSecs {
-		return fmt.Errorf("dirEvictionGraceSecs must be 0 or at least %d, got %d", minDirEvictionGraceSecs, secs)
+func validateNodesMemoryPercents(evict, refuse int) error {
+	if evict < 1 || refuse > 100 || evict >= refuse {
+		return fmt.Errorf("evictNodesMemoryPercent must be at least 1 and below refuseNodesMemoryPercent, which is at most 100, got %d and %d", evict, refuse)
 	}
 	return nil
 }

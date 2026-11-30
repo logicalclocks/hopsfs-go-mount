@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
+	"bazil.org/fuse"
 	"bazil.org/fuse/fs"
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
@@ -27,6 +29,7 @@ type trackerFixture struct {
 	root        *DirINode
 	tracker     *nodeTracker
 	heapLive    uint64
+	collections int
 	invalidated []invalidation
 }
 
@@ -39,6 +42,7 @@ func newTrackerFixture(t *testing.T) *trackerFixture {
 	f.tracker = f.fs.tracker
 	f.tracker.heapLimit = func() uint64 { return 100 }
 	f.tracker.heapLive = func() uint64 { return f.heapLive }
+	f.tracker.collect = func() { f.collections++ }
 	f.tracker.invalidate = func(parent fs.Node, name string) error {
 		f.invalidated = append(f.invalidated, invalidation{parent, name})
 		return nil
@@ -158,93 +162,108 @@ func TestTypeChangeReplacesTheNode(t *testing.T) {
 	assert.Equal(t, 0, f.tracker.unreferenced.len)
 }
 
-func TestColdSubtreeIsEvictedWithOneRequest(t *testing.T) {
+func TestOldestClosedFilesAreEvictedAboveTheEvictionMark(t *testing.T) {
 	f := newTrackerFixture(t)
-	a := f.dir(f.root, "a")
-	b := f.dir(a, "b")
-	f.file(b, "file")
-	hot := f.dir(f.root, "hot")
+	dir := f.dir(f.root, "dir")
+	open := f.file(dir, "open")
+	open.activeHandles = []*FileHandle{{}}
+	f.file(dir, "closed")
+	renamed := f.file(dir, "renamed")
+	dir.removeChildIfSame("renamed", renamed)
 
-	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
-	f.tracker.touch(&hot.baseDirNode)
-
-	f.heapLive = 70
+	f.heapLive = 65
 	f.pass()
-	assert.Empty(t, f.invalidated, "no eviction below the start mark")
+	assert.Empty(t, f.invalidated, "no eviction at the mark")
 
-	f.heapLive = 85
+	f.heapLive = 66
 	f.pass()
-	assert.Equal(t, []invalidation{{f.root, "a"}}, f.invalidated, "the largest subtree that is cold as a whole")
-}
+	assert.Equal(t, []invalidation{{dir, "closed"}}, f.invalidated, "neither the open file, nor the renamed one, nor the directory")
 
-func TestRequestBelowADirectoryKeepsItsAncestorsWarm(t *testing.T) {
-	f := newTrackerFixture(t)
-	a := f.dir(f.root, "a")
-	b := f.dir(a, "b")
-	cold := f.dir(f.root, "cold")
-
-	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
-	f.tracker.touch(&b.baseDirNode)
-
-	f.heapLive = 85
-	f.pass()
-	assert.Equal(t, []invalidation{{f.root, "cold"}}, f.invalidated)
-	assert.Equal(t, f.clock.Now(), a.lastUsed)
-	_ = cold
-}
-
-func TestEvictionContinuesUntilTheStopMark(t *testing.T) {
-	f := newTrackerFixture(t)
-	for i := 0; i < 3; i++ {
-		f.dir(f.root, fmt.Sprintf("d%d", i))
-	}
-	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
-
-	f.heapLive = 85
-	f.pass()
-	f.heapLive = 70
-	f.pass()
-	assert.Len(t, f.invalidated, 2, "between the marks an eviction that started goes on")
-	f.heapLive = 50
-	f.pass()
-	assert.Len(t, f.invalidated, 2)
-}
-
-func TestEvictionWaitsWhileForgetsAreStillArriving(t *testing.T) {
-	f := newTrackerFixture(t)
-	f.dir(f.root, "d")
-	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
-	f.heapLive = 85
-
-	f.tracker.stats.forgotten.Add(forgetsInFlight + 1)
-	f.pass()
-	assert.Empty(t, f.invalidated)
+	f.heapLive = 65
 	f.pass()
 	assert.Len(t, f.invalidated, 1)
 }
 
-func TestWithoutColdDirectoriesTheOldestClosedFilesAreEvicted(t *testing.T) {
+func TestNewNodesAreRefusedFromTheRefuseMarkUntilBelowTheEvictionMark(t *testing.T) {
 	f := newTrackerFixture(t)
-	f.tracker.dirGrace = 0
-	open := f.file(f.root, "open")
-	open.activeHandles = []*FileHandle{{}}
-	f.file(f.root, "closed")
-	renamed := f.file(f.root, "renamed")
-	f.root.removeChildIfSame("renamed", renamed)
 
 	f.heapLive = 85
 	f.pass()
-	assert.Equal(t, []invalidation{{f.root, "closed"}}, f.invalidated)
+	assert.False(t, f.tracker.refusesNewNodes())
+
+	f.heapLive = 86
+	f.pass()
+	assert.True(t, f.tracker.refusesNewNodes())
+
+	f.heapLive = 70
+	f.pass()
+	assert.True(t, f.tracker.refusesNewNodes(), "between the marks a refusal that started goes on")
+
+	f.heapLive = 65
+	f.pass()
+	assert.False(t, f.tracker.refusesNewNodes())
+	assert.Equal(t, int64(2), f.tracker.stats.outOfMemory.Load())
 }
 
-func TestNoEvictionWithoutAMemoryLimit(t *testing.T) {
+// Without a collection the live heap reading never changes, so a mount that
+// refuses all new work would refuse it for ever.
+func TestLiveHeapIsMeasuredAgainWhileUnderPressure(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.heapLive = 50
+	for i := 0; i < 2*collectEveryPasses; i++ {
+		f.pass()
+	}
+	assert.Equal(t, 0, f.collections, "no forced collection without pressure")
+
+	f.heapLive = 70
+	for i := 0; i < 2*collectEveryPasses; i++ {
+		f.pass()
+	}
+	assert.Equal(t, 2, f.collections)
+
+	f.heapLive = 90
+	f.pass()
+	f.collections = 0
+	for i := 0; i < 3; i++ {
+		f.pass()
+	}
+	assert.Equal(t, 3, f.collections, "every pass while new nodes are refused")
+}
+
+func TestNoEvictionAndNoRefusalWithoutAMemoryLimit(t *testing.T) {
 	f := newTrackerFixture(t)
 	f.tracker.heapLimit = func() uint64 { return 0 }
-	f.dir(f.root, "d")
-	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
+	f.file(f.root, "a")
 	f.heapLive = 1 << 40
 	f.pass()
 	assert.Empty(t, f.invalidated)
+	assert.False(t, f.tracker.refusesNewNodes())
+}
+
+func TestRequestsForNewNodesFailWithENOMEMWhileRefusing(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	rootNode, _ := fileSystem.Root()
+	root := rootNode.(*DirINode)
+	known := root.addOrUpdateChildInodeAttrs("test", "known", Attrs{Name: "known", Mode: 0644, Expires: mockClock.Now().Add(time.Hour)})
+	fileSystem.tracker.refusing.Store(true)
+
+	// No backend call is expected on the mock.
+	_, err := root.Lookup(nil, "unknown")
+	assert.Equal(t, syscall.ENOMEM, err)
+	_, err = root.ReadDirAll(nil)
+	assert.Equal(t, syscall.ENOMEM, err)
+	_, err = root.Mkdir(nil, &fuse.MkdirRequest{Name: "newdir"})
+	assert.Equal(t, syscall.ENOMEM, err)
+	_, _, err = root.Create(nil, &fuse.CreateRequest{Name: "newfile"}, &fuse.CreateResponse{})
+	assert.Equal(t, syscall.ENOMEM, err)
+
+	node, err := root.Lookup(nil, "known")
+	assert.Nil(t, err)
+	assert.Equal(t, known, node, "a node the mount holds is still served")
 }
 
 func TestRenamedNodeIsDetachedFromItsNewParent(t *testing.T) {
@@ -302,11 +321,13 @@ func TestNegativeCacheIsBounded(t *testing.T) {
 	assert.LessOrEqual(t, len(f.root.negativeCache), maxNegativeCacheEntries)
 }
 
-func TestDirEvictionGraceSecsValidation(t *testing.T) {
-	assert.Nil(t, validateDirEvictionGraceSecs(0))
-	assert.Nil(t, validateDirEvictionGraceSecs(minDirEvictionGraceSecs))
-	assert.NotNil(t, validateDirEvictionGraceSecs(minDirEvictionGraceSecs-1))
-	assert.NotNil(t, validateDirEvictionGraceSecs(-1))
+func TestNodesMemoryPercentsValidation(t *testing.T) {
+	assert.Nil(t, validateNodesMemoryPercents(65, 85))
+	assert.Nil(t, validateNodesMemoryPercents(1, 100))
+	assert.NotNil(t, validateNodesMemoryPercents(0, 85))
+	assert.NotNil(t, validateNodesMemoryPercents(85, 85))
+	assert.NotNil(t, validateNodesMemoryPercents(90, 85))
+	assert.NotNil(t, validateNodesMemoryPercents(65, 101))
 }
 
 func TestCgroupMemoryLimit(t *testing.T) {

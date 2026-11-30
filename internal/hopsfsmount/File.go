@@ -71,7 +71,6 @@ func (file *FileINode) AbsolutePath() string {
 func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	file.lockFile()
 	defer file.unlockFile()
-	file.FileSystem.tracker.touch(baseOf(file.Parent))
 
 	// Check fileProxy under fileHandleMutex to avoid race with closeStaging()
 	file.lockFileHandles()
@@ -113,7 +112,6 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	file.lockFile()
 	defer file.unlockFile()
-	file.FileSystem.tracker.touch(baseOf(file.Parent))
 
 	logger.Debug("Opening file", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.Attrs.Size})
 	handle, err := file.NewFileHandle(true, req.Flags)
@@ -422,7 +420,7 @@ func (file *FileINode) Register() bool {
 }
 
 func (file *FileINode) Unregister() {
-	file.FileSystem.tracker.unregister(&file.trackedNode)
+	file.FileSystem.tracker.unregister(&file.trackedNode, false)
 }
 
 // Lock order: fileHandleMutex (1) alone

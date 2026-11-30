@@ -5,6 +5,7 @@ package hopsfsmount
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
 	"sync"
@@ -33,18 +34,15 @@ const (
 )
 
 const (
-	// Eviction starts when the live heap passes the first share of the Go soft
-	// memory limit and continues until it is below the second.
-	evictStartPercent = 80
-	evictStopPercent  = 60
+	// Files the kernel is asked to drop per pass under memory pressure. The
+	// kernel takes the directory's lock for each one, so a pass can take
+	// several seconds when the directory is being walked.
+	fileEvictionBatch = 4000
 
-	// Files the kernel is asked to drop per pass when no directory is cold.
-	fileEvictionBatch = 1000
-
-	// A subtree eviction is followed by one FORGET per node below it. While
-	// more than this many arrived since the last pass the kernel is still
-	// working through one, and its effect on memory is not visible yet.
-	forgetsInFlight = 1000
+	// The live heap is only measured by a collection, and nothing triggers one
+	// while the mount is idle or refusing work. Under pressure the worker runs
+	// one every this many passes, and every pass while it refuses new nodes.
+	collectEveryPasses = 5
 )
 
 // trackedNode is the tracker's view of one node. It is embedded in FileINode
@@ -52,10 +50,6 @@ const (
 type trackedNode struct {
 	// Written with nodeTracker.mu held, read without it.
 	state atomic.Int32
-
-	// Unix second of the last touch of a directory, to limit touches to one
-	// per second without taking nodeTracker.mu.
-	touched atomic.Int64
 
 	// The remaining fields are guarded by nodeTracker.mu once the node is
 	// reachable from a children map.
@@ -65,7 +59,6 @@ type trackedNode struct {
 	list       *nodeList
 	prev, next *trackedNode
 	expires    time.Time // unreferenced nodes: when the worker drops them
-	lastUsed   time.Time // directories: last request in it or below it
 }
 
 func (tn *trackedNode) init(owner fs.Node, parent Pather, name string) {
@@ -140,18 +133,20 @@ func (l *nodeList) remove(tn *trackedNode) {
 }
 
 type trackerStats struct {
-	listed         atomic.Int64 // nodes created from listings
-	listedUsed     atomic.Int64 // of those, looked up before they expired
-	listedExpired  atomic.Int64
-	listedSkipped  atomic.Int64 // listed entries that got no node: cap reached
-	refused        atomic.Int64 // dead nodes refused to the kernel
-	forgotten      atomic.Int64
-	dirEvictions   atomic.Int64
-	fileEvictions  atomic.Int64
-	evictionPasses atomic.Int64
+	listed        atomic.Int64 // nodes created from listings
+	listedUsed    atomic.Int64 // of those, looked up before they expired
+	listedExpired atomic.Int64
+	listedSkipped atomic.Int64 // listed entries that got no node: cap reached
+	refused       atomic.Int64 // dead nodes refused to the kernel
+	forgotten     atomic.Int64
+	fileEvictions atomic.Int64
+	outOfMemory   atomic.Int64 // requests answered with ENOMEM
 }
 
 // nodeTracker follows which nodes the kernel holds and removes the others.
+// Under memory pressure it asks the kernel to give up files, never
+// directories: dropping a directory's entry makes getcwd fail for a process
+// whose working directory it is.
 //
 // mu is a leaf lock: nothing else is locked and no call into the FUSE server
 // is made while it is held. Register and Unregister take it with the server's
@@ -159,18 +154,23 @@ type trackerStats struct {
 type nodeTracker struct {
 	clock           Clock
 	maxUnreferenced int
-	dirGrace        time.Duration // 0: directories are never evicted
+	evictPercent    uint64        // of heapLimit: above it files are evicted
+	refusePercent   uint64        // of heapLimit: above it new nodes are refused
 	heapLive        func() uint64
-	heapLimit       func() uint64 // 0: no limit, so no eviction
+	heapLimit       func() uint64 // 0: no limit, so no eviction and no refusal
+	collect         func()
 	invalidate      func(parent fs.Node, name string) error
 
-	mu            sync.Mutex
-	unreferenced  nodeList // oldest first, which is also expiry order
-	files         nodeList // referenced files, oldest first
-	dirs          nodeList // referenced directories, least recently used first
-	dead          []*trackedNode
-	evicting      bool
-	lastForgotten int64
+	mu           sync.Mutex
+	unreferenced nodeList // oldest first, which is also expiry order
+	files        nodeList // referenced files, oldest first
+	dirs         int      // referenced directories
+	dead         []*trackedNode
+
+	// Written by the worker only.
+	evicting atomic.Bool
+	refusing atomic.Bool
+	passes   int
 
 	stats trackerStats
 }
@@ -179,9 +179,11 @@ func newNodeTracker(clock Clock) *nodeTracker {
 	return &nodeTracker{
 		clock:           clock,
 		maxUnreferenced: MaxUnreferencedNodes,
-		dirGrace:        time.Duration(DirEvictionGraceSecs) * time.Second,
+		evictPercent:    uint64(EvictNodesMemoryPercent),
+		refusePercent:   uint64(RefuseNodesMemoryPercent),
 		heapLive:        heapLiveBytes,
 		heapLimit:       softMemoryLimit,
+		collect:         runtime.GC,
 	}
 }
 
@@ -269,19 +271,20 @@ func (t *nodeTracker) register(tn *trackedNode, isDir bool) bool {
 		t.stats.listedUsed.Add(1)
 	}
 	tn.state.Store(int32(nodeReferenced))
-	if !isDir {
+	if isDir {
+		t.dirs++
+	} else {
 		t.files.pushBack(tn)
-	} else if t.dirGrace > 0 {
-		tn.lastUsed = t.clock.Now()
-		t.dirs.pushBack(tn)
 	}
 	return true
 }
 
-func (t *nodeTracker) unregister(tn *trackedNode) {
+func (t *nodeTracker) unregister(tn *trackedNode, isDir bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if tn.list != nil {
+	if isDir {
+		t.dirs--
+	} else if tn.list != nil {
 		tn.list.remove(tn)
 	}
 	tn.state.Store(int32(nodeDead))
@@ -296,31 +299,15 @@ func (t *nodeTracker) moved(tn *trackedNode, parent *baseDirNode, name string) {
 	tn.name = name
 }
 
-// touch records a request in dir. It also refreshes every ancestor, stopping
-// at the first one already touched this second, so a directory is never
-// colder than anything below it.
-func (t *nodeTracker) touch(dir *baseDirNode) {
-	if t.dirGrace <= 0 || dir == nil {
-		return
+// refusesNewNodes reports whether a request that would create a node has to
+// fail with ENOMEM. It stays true until the live heap is back below the
+// eviction mark.
+func (t *nodeTracker) refusesNewNodes() bool {
+	if !t.refusing.Load() {
+		return false
 	}
-	now := t.clock.Now()
-	second := now.Unix()
-	if dir.touched.Swap(second) == second {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for {
-		if dir.list == &t.dirs {
-			t.dirs.remove(&dir.trackedNode)
-			t.dirs.pushBack(&dir.trackedNode)
-		}
-		dir.lastUsed = now
-		dir = dir.parent
-		if dir == nil || dir.touched.Swap(second) == second {
-			return
-		}
-	}
+	t.stats.outOfMemory.Add(1)
+	return true
 }
 
 type detachment struct {
@@ -332,12 +319,12 @@ type detachment struct {
 type eviction struct {
 	parent *baseDirNode
 	name   string
-	file   *FileINode // nil when a directory is evicted
+	file   *FileINode
 }
 
 // pass does one round of the worker's jobs: drop expired unreferenced nodes,
 // detach dead nodes from their parents, and under memory pressure ask the
-// kernel to give nodes up.
+// kernel to give files up.
 func (t *nodeTracker) pass(now time.Time) {
 	t.mu.Lock()
 	for tn := t.unreferenced.head; tn != nil && now.After(tn.expires); tn = t.unreferenced.head {
@@ -353,98 +340,81 @@ func (t *nodeTracker) pass(now time.Time) {
 		}
 	}
 	t.dead = nil
-	evictions := t.chooseEvictions(now)
 	t.mu.Unlock()
 
 	for _, d := range detachments {
 		d.parent.removeChildIfSame(d.name, d.node)
 	}
-	for _, e := range evictions {
-		t.evict(e)
+
+	t.passes++
+	t.measurePressure()
+	if t.evicting.Load() {
+		t.evictOldestFiles()
 	}
 }
 
-// chooseEvictions returns what the kernel should be asked to drop in this
-// pass: the largest subtree that is cold as a whole, or else a batch of the
-// oldest files. Called with mu held.
-func (t *nodeTracker) chooseEvictions(now time.Time) []eviction {
-	forgotten := t.stats.forgotten.Load()
-	arrived := forgotten - t.lastForgotten
-	t.lastForgotten = forgotten
-
+// measurePressure sets evicting and refusing from the live heap. Called
+// without mu: a collection can take long, and Register waits on mu with the
+// FUSE server's node table locked.
+func (t *nodeTracker) measurePressure() {
 	limit := t.heapLimit()
-	if limit == 0 || t.invalidate == nil {
-		return nil
+	if limit == 0 {
+		return
+	}
+	if t.refusing.Load() || (t.evicting.Load() && t.passes%collectEveryPasses == 0) {
+		t.collect()
 	}
 	live := t.heapLive()
-	if live > limit/100*evictStartPercent {
-		t.evicting = true
-	} else if live < limit/100*evictStopPercent {
-		t.evicting = false
-	}
-	if !t.evicting || arrived > forgetsInFlight {
-		return nil
-	}
-	t.stats.evictionPasses.Add(1)
-
-	if victim := t.dirs.head; victim != nil && now.Sub(victim.lastUsed) >= t.dirGrace {
-		for {
-			p := victim.parent
-			// p.parent == nil: p is the mount root, which is never evicted.
-			if p == nil || p.parent == nil || p.list != &t.dirs || now.Sub(p.lastUsed) < t.dirGrace {
-				break
-			}
-			victim = &p.trackedNode
+	t.evicting.Store(live > limit/100*t.evictPercent)
+	if !t.evicting.Load() {
+		if t.refusing.Swap(false) {
+			logger.Warn("Memory is back below the eviction mark, new files and directories are accepted again", nil)
 		}
-		// Not chosen again until another grace period has passed, in case the
-		// kernel keeps the directory because something uses it.
-		t.dirs.remove(victim)
-		victim.lastUsed = now
-		t.dirs.pushBack(victim)
-		return []eviction{{parent: victim.parent, name: victim.name}}
+	} else if live > limit/100*t.refusePercent && !t.refusing.Swap(true) {
+		logger.Warn(fmt.Sprintf("Live heap %d of limit %d: requests for new files and directories fail with ENOMEM until files the kernel holds are released", live, limit), nil)
 	}
+}
 
+func (t *nodeTracker) evictOldestFiles() {
+	if t.invalidate == nil {
+		return
+	}
+	t.mu.Lock()
 	n := min(fileEvictionBatch, t.files.len)
 	evictions := make([]eviction, 0, n)
 	for i := 0; i < n; i++ {
 		tn := t.files.head
 		t.files.remove(tn)
 		t.files.pushBack(tn)
-		evictions = append(evictions, eviction{parent: tn.parent, name: tn.name, file: tn.owner.(*FileINode)})
+		evictions = append(evictions, eviction{tn.parent, tn.name, tn.owner.(*FileINode)})
 	}
-	return evictions
-}
+	t.mu.Unlock()
 
-func (t *nodeTracker) evict(e eviction) {
-	if e.file != nil {
+	for _, e := range evictions {
 		// The kernel drops the name whatever it refers to by now, so a file
 		// that was renamed or replaced meanwhile is left alone.
 		if e.file.countActiveHandles() > 0 || !e.parent.hasChild(e.name, e.file) {
-			return
+			continue
 		}
 		t.stats.fileEvictions.Add(1)
-	} else {
-		t.stats.dirEvictions.Add(1)
-	}
-	err := t.invalidate(e.parent.owner, e.name)
-	if err != nil && err != fuse.ErrNotCached {
-		logger.Debug("Kernel did not drop the entry", logger.Fields{Operation: Forget, Path: e.name, Error: err})
+		err := t.invalidate(e.parent.owner, e.name)
+		if err != nil && err != fuse.ErrNotCached {
+			logger.Debug("Kernel did not drop the entry", logger.Fields{Operation: Forget, Path: e.name, Error: err})
+		}
 	}
 }
 
 // start runs the worker for the life of the process. invalidate asks the
 // kernel to drop the entry name of the directory node parent.
 func (t *nodeTracker) start(invalidate func(parent fs.Node, name string) error) {
-	t.mu.Lock()
 	t.invalidate = invalidate
-	t.mu.Unlock()
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		for passes := 1; ; passes++ {
+		for {
 			<-ticker.C
 			t.pass(t.clock.Now())
-			if passes%60 == 0 {
+			if t.passes%60 == 0 {
 				t.logStats()
 			}
 		}
@@ -453,14 +423,13 @@ func (t *nodeTracker) start(invalidate func(parent fs.Node, name string) error) 
 
 func (t *nodeTracker) logStats() {
 	t.mu.Lock()
-	unreferenced, files, dirs := t.unreferenced.len, t.files.len, t.dirs.len
-	evicting := t.evicting
+	unreferenced, files, dirs := t.unreferenced.len, t.files.len, t.dirs
 	t.mu.Unlock()
 	s := &t.stats
-	logger.Info(fmt.Sprintf("Nodes: unreferenced=%d files=%d dirs=%d heapLive=%d heapLimit=%d evicting=%v "+
+	logger.Info(fmt.Sprintf("Nodes: unreferenced=%d files=%d dirs=%d heapLive=%d heapLimit=%d evicting=%v refusing=%v "+
 		"listed=%d listedUsed=%d listedExpired=%d listedSkipped=%d refused=%d forgotten=%d "+
-		"evictionPasses=%d dirEvictions=%d fileEvictions=%d",
-		unreferenced, files, dirs, t.heapLive(), t.heapLimit(), evicting,
+		"fileEvictions=%d outOfMemory=%d",
+		unreferenced, files, dirs, t.heapLive(), t.heapLimit(), t.evicting.Load(), t.refusing.Load(),
 		s.listed.Load(), s.listedUsed.Load(), s.listedExpired.Load(), s.listedSkipped.Load(), s.refused.Load(), s.forgotten.Load(),
-		s.evictionPasses.Load(), s.dirEvictions.Load(), s.fileEvictions.Load()), nil)
+		s.fileEvictions.Load(), s.outOfMemory.Load()), nil)
 }
