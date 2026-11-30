@@ -57,7 +57,16 @@ var NameNodeDialTimeout time.Duration = 30 * time.Second
 var NameNodeTCPUserTimeout time.Duration = 30 * time.Second
 var MaxReadaheadBytes int = 64 * 1024
 
+var MaxUnreferencedNodes int = 100000
+var DirEvictionGraceSecs int = 120
+
 const maxReadaheadBytesLimit = 8 * 1024 * 1024
+
+// The FUSE library tells the kernel that a directory entry stays valid for
+// this long (entryValidTime in bazil.org/fuse/fs). Within it the kernel uses
+// a directory without asking the mount, so a shorter grace period would evict
+// directories that are in use.
+const minDirEvictionGraceSecs = 60
 
 func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.BoolVar(&LazyMount, "lazy", false, "Allows to mount HopsFS filesystem before HopsFS is available")
@@ -100,6 +109,9 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.DurationVar(&StagingCacheStatsReportingInterval, "stagingCacheStatsReportingInterval", 0, "Interval for cache hit ratio reporting (0 to disable, e.g., 1m for every minute)")
 	flag.IntVar(&MaxReadaheadBytes, "maxReadaheadBytes", 64*1024, "Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served")
 
+	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 100000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs. Entries listed beyond this get no node and cost one backend call when looked up")
+	flag.IntVar(&DirEvictionGraceSecs, "dirEvictionGraceSecs", 120, "Under memory pressure the kernel is asked to forget a directory, with everything below it, once nothing in it was used for this many seconds. A process whose working directory is evicted gets ENOENT from getcwd. 0 turns directory eviction off; otherwise at least 60")
+
 	flag.Usage = usage
 	flag.Parse()
 
@@ -132,6 +144,14 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	}
 
 	if err := validateMaxReadaheadBytes(MaxReadaheadBytes); err != nil {
+		log.Fatalf("Invalid config. %v", err)
+	}
+
+	if MaxUnreferencedNodes < 0 {
+		log.Fatalf("Invalid config. maxUnreferencedNodes can not be negative")
+	}
+
+	if err := validateDirEvictionGraceSecs(DirEvictionGraceSecs); err != nil {
 		log.Fatalf("Invalid config. %v", err)
 	}
 
@@ -252,6 +272,13 @@ func GetMountOptions(ro bool) []fuse.MountOption {
 func validateMaxReadaheadBytes(bytes int) error {
 	if bytes < 1 || bytes > maxReadaheadBytesLimit {
 		return fmt.Errorf("maxReadaheadBytes must be between 1 and %d, got %d", maxReadaheadBytesLimit, bytes)
+	}
+	return nil
+}
+
+func validateDirEvictionGraceSecs(secs int) error {
+	if secs != 0 && secs < minDirEvictionGraceSecs {
+		return fmt.Errorf("dirEvictionGraceSecs must be 0 or at least %d, got %d", minDirEvictionGraceSecs, secs)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ package hopsfsmount
 
 import (
 	"hash/fnv"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -21,45 +22,144 @@ type baseDirNode struct {
 	negativeCache map[string]time.Time // Caches "not found" results: name -> expiry time
 	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache
 	dirMutex      sync.Mutex           // One read or write operation on a directory at a time
+	trackedNode
 }
 
+// A directory's negative cache is emptied when it reaches this many names, so
+// a program probing for names that do not exist cannot grow it without bound.
+const maxNegativeCacheEntries = 1024
+
 func newDirINode(fileSystem *FileSystem, parent Pather, attrs Attrs) *DirINode {
-	return &DirINode{
+	dir := &DirINode{
 		baseDirNode: baseDirNode{
 			FileSystem: fileSystem,
 			Parent:     parent,
 			Attrs:      attrs,
 		},
 	}
+	dir.trackedNode.init(dir, parent, attrs.Name)
+	return dir
 }
 
+func newFileINode(fileSystem *FileSystem, parent Pather, attrs Attrs) *FileINode {
+	file := &FileINode{FileSystem: fileSystem, Parent: parent, Attrs: attrs}
+	file.trackedNode.init(file, parent, attrs.Name)
+	return file
+}
+
+// getChildInode returns the node cached under name, or nil. A dead node is
+// removed and reported as absent.
 func (dir *baseDirNode) getChildInode(operation, name string) fs.Node {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
-	if dir.children == nil {
-		dir.children = make(map[string]fs.Node)
+	node := dir.children[name]
+	if node != nil && nodeIsDead(node) {
+		dir.deleteChildLocked(name)
 		return nil
 	}
-
-	node := dir.children[name]
-	if node != nil {
-		logger.Debug("Children's List. getChildInode ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-	} else {
-		logger.Debug("Children's List. getChildInode. Not Found  ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-	}
-
 	return node
 }
 
+// deleteChildLocked removes name and releases the map once it is empty: a Go
+// map keeps its buckets after its entries are deleted.
+func (dir *baseDirNode) deleteChildLocked(name string) {
+	delete(dir.children, name)
+	if len(dir.children) == 0 {
+		dir.children = nil
+	}
+}
+
+// removeChildInode removes whatever node is cached under name, because the
+// name no longer refers to it on the backend.
 func (dir *baseDirNode) removeChildInode(operation, name string) {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
-	if dir.children != nil {
-		delete(dir.children, name)
-		logger.Debug("Children's List. removeChildInode ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
+	if node, ok := dir.children[name]; ok {
+		dir.deleteChildLocked(name)
+		if tn := trackedOf(node); tn != nil {
+			dir.FileSystem.tracker.retire(tn)
+		}
 	}
+}
+
+// removeChildIfSame removes name only while it still maps to node, so a node
+// created under the same name since then is left alone.
+func (dir *baseDirNode) removeChildIfSame(name string, node fs.Node) {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if dir.children[name] == node {
+		dir.deleteChildLocked(name)
+	}
+}
+
+func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	return dir.children[name] == node
+}
+
+// addOrUpdateChild returns the node cached under name with attrs applied,
+// creating it with parent as its Parent when there is none of the right type.
+//
+// listed marks a call from a directory listing, whose entries the kernel has
+// not asked for. A node it creates is unreferenced, and when the mount already
+// holds as many of those as it may, no node is created and nil is returned.
+func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs, listed bool) fs.Node {
+	tracker := dir.FileSystem.tracker
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	isDir := attrs.Mode&os.ModeDir != 0
+	if node, ok := dir.children[name]; ok {
+		var tn *trackedNode
+		reusable := false
+		switch n := node.(type) {
+		case *DirINode:
+			tn, reusable = &n.trackedNode, isDir
+			if reusable && !tn.is(nodeDead) {
+				n.Attrs = attrs
+			}
+		case *FileINode:
+			tn, reusable = &n.trackedNode, !isDir
+			if reusable && !tn.is(nodeDead) {
+				n.Attrs = attrs
+			}
+		}
+		if reusable && !tn.is(nodeDead) {
+			if listed {
+				tracker.relisted(tn, attrs.Expires)
+			} else {
+				tracker.claim(tn)
+			}
+			return node
+		}
+		dir.deleteChildLocked(name)
+		if tn != nil {
+			tracker.retire(tn)
+		}
+	}
+
+	var node fs.Node
+	var tn *trackedNode
+	if isDir {
+		child := newDirINode(dir.FileSystem, parent, attrs)
+		node, tn = child, &child.trackedNode
+	} else {
+		child := newFileINode(dir.FileSystem, parent, attrs)
+		node, tn = child, &child.trackedNode
+	}
+	if listed && !tracker.addListed(tn, attrs.Expires) {
+		return nil
+	}
+	if dir.children == nil {
+		dir.children = make(map[string]fs.Node)
+	}
+	dir.children[name] = node
+	return node
 }
 
 // used in rename. when an inode is moved from one dir to another
@@ -108,7 +208,7 @@ func (dir *baseDirNode) addNegativeCacheEntry(name string) {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
-	if dir.negativeCache == nil {
+	if dir.negativeCache == nil || len(dir.negativeCache) >= maxNegativeCacheEntries {
 		dir.negativeCache = make(map[string]time.Time)
 	}
 
@@ -140,19 +240,6 @@ func (dir *baseDirNode) lockChildrenMutex() {
 
 func (dir *baseDirNode) unlockChildrenMutex() {
 	dir.childrenMutex.Unlock()
-}
-
-func (dir *baseDirNode) Forget() {
-	dir.lockMutex()
-	defer dir.unlockMutex()
-	// inodes are removed on delete and rename operations.
-	// this forget call is redundant and it causes problems.
-	// In the mount point we identify inodes by names.
-	// For example, we remove a file /some/dir/file. Before
-	// the forget call is processed if the user recreates the
-	// file /some/dir/file then processing forget request
-	// would lead to deleting a correct inode
-	// to fix this issue we have to use inode IDs
 }
 
 // inodeStatter is the interface satisfied by directory nodes that can stat their

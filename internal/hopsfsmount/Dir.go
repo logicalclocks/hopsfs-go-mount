@@ -28,7 +28,7 @@ var _ fs.NodeStringLookuper = (*DirINode)(nil)
 var _ fs.NodeMkdirer = (*DirINode)(nil)
 var _ fs.NodeRemover = (*DirINode)(nil)
 var _ fs.NodeRenamer = (*DirINode)(nil)
-var _ fs.NodeForgetter = (*DirINode)(nil)
+var _ fs.NodeRegistrar = (*DirINode)(nil)
 var _ fs.NodeSymlinker = (*DirINode)(nil)
 var _ fs.NodeReadlinker = (*DirINode)(nil)
 var _ fs.NodeLinker = (*DirINode)(nil)
@@ -55,6 +55,7 @@ func (dir *DirINode) AbsolutePathForChild(name string) string {
 func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	dir.lockMutex()
 	defer dir.unlockMutex()
+	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	if dir.Parent != nil && dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
 		_, err := parentStatInodeInHopsFS(dir.Parent, GetattrDir, dir.Attrs.Name, &dir.Attrs)
@@ -72,6 +73,7 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 func (dir *DirINode) Lookup(ctx context.Context, name string) (fs.Node, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
+	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	return dir.LookupInt(Lookup, name)
 }
@@ -111,6 +113,8 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
+	dir.FileSystem.tracker.touch(&dir.baseDirNode)
+
 	absolutePath := dir.AbsolutePath()
 	logger.Info("Read directory", logger.Fields{Operation: ReadDir, Path: absolutePath})
 
@@ -128,8 +132,11 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 				Name:  a.Name,
 				Type:  a.FuseNodeType(),
 			})
-			// Speculatively pre-create a child node with cached attributes.
-			dir.addOrUpdateChildInodeAttrs(ReadDir, a.Name, a)
+			// A node made here is only of use until its attributes expire,
+			// so none is made when they are not cached at all.
+			if CacheAttrsTimeDuration > 0 {
+				dir.addOrUpdateChild(dir, a.Name, a, true)
+			}
 		}
 	}
 
@@ -147,6 +154,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
+	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	targetPath := dir.AbsolutePathForChild(req.Name)
 
@@ -190,6 +198,7 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (fs.Node, fs.Handle, error) {
 	dir.lockMutex()
 	defer dir.unlockMutex()
+	dir.FileSystem.tracker.touch(&dir.baseDirNode)
 
 	req.Mode = ComputePermissions(req.Mode)
 	targetPath := dir.AbsolutePathForChild(req.Name)
@@ -232,7 +241,7 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 		// makes the kernel look the path up again, with the name gone from
 		// the negative cache now, and open the file it finds as an OPEN.
 		logger.Info("Create of an existing file, sending the kernel back to look it up", logger.Fields{Operation: Create, Path: targetPath, Flags: req.Flags})
-		dir.removeChildInode(Create, req.Name)
+		dir.discardChild(req.Name, file)
 		return nil, nil, syscall.ESTALE
 	}
 	if err == nil {
@@ -245,7 +254,7 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 		if handle != nil {
 			handle.abandon(ctx)
 		}
-		dir.removeChildInode(Create, req.Name)
+		dir.discardChild(req.Name, file)
 		return nil, nil, err
 	}
 	// Note: handle is already added to activeHandles inside NewFileHandle
@@ -413,7 +422,8 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 
 	// Source side: oldName no longer exists at srcParent.
 	if srcInode != nil {
-		srcParent.removeChildInode(Rename, oldName)
+		// Not removeChildInode: the node lives on under its new name.
+		srcParent.removeChildIfSame(oldName, srcInode)
 	}
 	srcParent.addNegativeCacheEntry(oldName)
 
@@ -430,6 +440,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		logger.Trace("Rename src is file", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 		fnode.Attrs.Name = newName
 		fnode.Parent = dstDir
+		srcParent.FileSystem.tracker.moved(&fnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, fnode)
 	}
 
@@ -437,6 +448,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		logger.Trace("Rename src is dir", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 		dnode.Attrs.Name = newName
 		dnode.Parent = dstDir
+		srcParent.FileSystem.tracker.moved(&dnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, dnode)
 	}
 
@@ -463,44 +475,23 @@ func (dir *DirINode) statInodeInHopsFS(operation, name string, attrs *Attrs) (fs
 	return inode, nil
 }
 
-// addOrUpdateChildInodeAttrs caches a child inode under name. New children are wired with
-// dir as their Parent so AbsolutePath() walks up through the real-tree type.
+// addOrUpdateChildInodeAttrs caches a child inode under name, for a request
+// that hands the node to the kernel. New children are wired with dir as their
+// Parent so AbsolutePath() walks up through the real-tree type.
 func (dir *DirINode) addOrUpdateChildInodeAttrs(operation, name string, attrs Attrs) fs.Node {
-	dir.lockChildrenMutex()
-	defer dir.unlockChildrenMutex()
+	return dir.addOrUpdateChild(dir, name, attrs, false)
+}
 
-	if dir.children == nil {
-		dir.children = make(map[string]fs.Node)
-	}
+// discardChild drops a node this request created but will not return.
+func (dir *DirINode) discardChild(name string, file *FileINode) {
+	dir.removeChildIfSame(name, file)
+	dir.FileSystem.tracker.retire(&file.trackedNode)
+}
 
-	shouldBeDir := (attrs.Mode & os.ModeDir) != 0
-	if node, ok := dir.children[name]; ok {
-		if shouldBeDir {
-			if dnode, ok := (node).(*DirINode); ok {
-				dnode.Attrs = attrs
-				logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Update ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-				return node
-			}
-			node = newDirINode(dir.FileSystem, dir, attrs)
-		} else {
-			if fnode, ok := (node).(*FileINode); ok {
-				fnode.Attrs = attrs
-				logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Update ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-				return node
-			}
-			node = &FileINode{FileSystem: dir.FileSystem, Parent: dir, Attrs: attrs}
-		}
-		dir.children[name] = node
-		logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Replace ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-		return node
-	}
-	var node fs.Node
-	if shouldBeDir {
-		node = newDirINode(dir.FileSystem, dir, attrs)
-	} else {
-		node = &FileINode{FileSystem: dir.FileSystem, Parent: dir, Attrs: attrs}
-	}
-	dir.children[name] = node
-	logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Add ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-	return node
+func (dir *DirINode) Register() bool {
+	return dir.FileSystem.tracker.register(&dir.trackedNode, true)
+}
+
+func (dir *DirINode) Unregister() {
+	dir.FileSystem.tracker.unregister(&dir.trackedNode)
 }

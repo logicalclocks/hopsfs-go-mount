@@ -23,6 +23,8 @@ Options:
         Client key location (default "/srv/hops/super_crypto/hdfs/hdfs_priv.pem")
   -delaySyncUntilClose
         Delay sync/flush operations until file close (default true)
+  -dirEvictionGraceSecs int
+        Under memory pressure the kernel is asked to forget a directory, with everything below it, once nothing in it was used for this many seconds. A process whose working directory is evicted gets ENOENT from getcwd. 0 turns directory eviction off; otherwise at least 60 (default 120)
   -enableDefaultPermissions
         Enable FUSE default_permissions option. If disabled, permissions are not checked by kernel and only checked on server side (default true)
   -enablePageCache
@@ -49,6 +51,8 @@ Options:
         Log file path. By default the log is written to console
   -logLevel string
         logs to be printed. error, warn, info, debug, trace (default "info")
+  -maxUnreferencedNodes int
+        Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs. Entries listed beyond this get no node and cost one backend call when looked up (default 100000)
   -maxReadaheadBytes int
         Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served (default 65536)
   -numConnections int
@@ -119,6 +123,43 @@ An added connection stays open until the mount exits. The namenode closes
 idle connections only once it holds `ipc.client.idlethreshold` (4000) of
 them, so size the limit with the number of mounts in mind.
 `-numExtraConnections 0` turns adding connections off.
+
+Memory
+------
+
+The mount keeps one node in memory for every file and directory the kernel
+holds, and the kernel holds everything a program has looked up until the
+kernel itself runs short of memory. That memory is charged to the container
+of the program, so the mount's own container can run out first.
+
+At start the mount reads its container's memory limit and sets the Go soft
+memory limit to 65% of it. `GOMEMLIMIT` in the environment overrides this.
+Without a container limit and without `GOMEMLIMIT` nothing below applies.
+
+When the live heap passes 80% of the soft limit, the mount asks the kernel to
+give nodes up, once per second, until the live heap is below 60%:
+
+1. The directory that has gone unused for longest, if that is at least
+   `-dirEvictionGraceSecs`. The mount takes the largest subtree around it
+   that is unused as a whole, and one request makes the kernel drop every
+   unused entry below it. Open files and the directories above them stay.
+2. If no directory has been unused for that long, the 1000 oldest files that
+   are not open.
+
+Directory eviction has a cost. A process whose working directory is the
+evicted directory, or one below it, gets `ENOENT` from `getcwd()` until it
+changes into the directory again. Anything mounted on a path below the
+evicted directory is detached. `-dirEvictionGraceSecs 0` turns directory
+eviction off and leaves only step 2.
+
+Entries of a directory listing that no program has looked up yet are kept
+for `-cacheAttrsTimeSecs`, at most `-maxUnreferencedNodes` of them.
+
+Every minute the mount logs its node counts at INFO:
+
+```
+Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false listed=5210 listedUsed=4100 listedExpired=1110 listedSkipped=0 refused=0 forgotten=3020 evictionPasses=0 dirEvictions=0 fileEvictions=0
+```
 
 Virtual Directories
 -------------------

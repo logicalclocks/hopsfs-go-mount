@@ -1,0 +1,354 @@
+// Copyright (c) Hopsworks AB. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for details.
+package hopsfsmount
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"bazil.org/fuse/fs"
+	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/assert"
+)
+
+type invalidation struct {
+	parent fs.Node
+	name   string
+}
+
+// trackerFixture is a file system with no backend, a settable heap reading
+// and a record of what the kernel was asked to drop.
+type trackerFixture struct {
+	clock       *MockClock
+	fs          *FileSystem
+	root        *DirINode
+	tracker     *nodeTracker
+	heapLive    uint64
+	invalidated []invalidation
+}
+
+func newTrackerFixture(t *testing.T) *trackerFixture {
+	f := &trackerFixture{clock: &MockClock{}}
+	f.fs, _ = NewFileSystem(nil, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(f.clock), f.clock)
+	root, err := f.fs.Root()
+	assert.Nil(t, err)
+	f.root = root.(*DirINode)
+	f.tracker = f.fs.tracker
+	f.tracker.heapLimit = func() uint64 { return 100 }
+	f.tracker.heapLive = func() uint64 { return f.heapLive }
+	f.tracker.invalidate = func(parent fs.Node, name string) error {
+		f.invalidated = append(f.invalidated, invalidation{parent, name})
+		return nil
+	}
+	return f
+}
+
+func (f *trackerFixture) listed(dir *DirINode, name string) fs.Node {
+	return dir.addOrUpdateChild(dir, name, Attrs{Name: name, Mode: 0644, Expires: f.clock.Now().Add(CacheAttrsTimeDuration)}, true)
+}
+
+func (f *trackerFixture) file(dir *DirINode, name string) *FileINode {
+	file := dir.addOrUpdateChildInodeAttrs("test", name, Attrs{Name: name, Mode: 0644}).(*FileINode)
+	if !file.Register() {
+		panic("new file was refused")
+	}
+	return file
+}
+
+func (f *trackerFixture) dir(parent *DirINode, name string) *DirINode {
+	dir := parent.addOrUpdateChildInodeAttrs("test", name, Attrs{Name: name, Mode: os.ModeDir | 0755}).(*DirINode)
+	if !dir.Register() {
+		panic("new directory was refused")
+	}
+	return dir
+}
+
+func (f *trackerFixture) pass() {
+	f.tracker.pass(f.clock.Now())
+}
+
+func TestListedNodeIsDroppedWhenItsAttributesExpire(t *testing.T) {
+	f := newTrackerFixture(t)
+	node := f.listed(f.root, "a")
+	assert.NotNil(t, node)
+
+	f.clock.NotifyTimeElapsed(CacheAttrsTimeDuration - time.Second)
+	f.pass()
+	assert.Equal(t, node, f.root.getChildInode("test", "a"))
+
+	f.clock.NotifyTimeElapsed(2 * time.Second)
+	f.pass()
+	assert.Nil(t, f.root.getChildInode("test", "a"))
+	assert.Nil(t, f.root.children, "an emptied children map is released")
+	assert.False(t, node.(*FileINode).Register(), "a dropped node must not reach the kernel")
+}
+
+func TestNodeTheKernelHoldsOutlivesItsAttributes(t *testing.T) {
+	f := newTrackerFixture(t)
+	node := f.listed(f.root, "a").(*FileINode)
+	assert.True(t, node.Register())
+	assert.Equal(t, int64(1), f.tracker.stats.listedUsed.Load())
+
+	f.clock.NotifyTimeElapsed(time.Hour)
+	f.pass()
+	assert.Equal(t, fs.Node(node), f.root.getChildInode("test", "a"))
+
+	node.Unregister()
+	f.pass()
+	assert.Nil(t, f.root.getChildInode("test", "a"))
+}
+
+func TestForgottenNodeIsAbsentBeforeTheWorkerDetachesIt(t *testing.T) {
+	f := newTrackerFixture(t)
+	old := f.file(f.root, "a")
+	old.Unregister()
+
+	assert.False(t, old.Register())
+	assert.Nil(t, f.root.getChildInode("test", "a"))
+	replacement := f.root.addOrUpdateChildInodeAttrs("test", "a", Attrs{Name: "a", Mode: 0644})
+	assert.NotSame(t, old, replacement)
+
+	f.pass()
+	assert.Equal(t, replacement, f.root.getChildInode("test", "a"), "the late detach of the old node must leave the new one")
+}
+
+func TestLateForgetLeavesARecreatedFile(t *testing.T) {
+	f := newTrackerFixture(t)
+	old := f.file(f.root, "a")
+	f.root.removeChildInode("test", "a")
+	recreated := f.file(f.root, "a")
+
+	old.Unregister()
+	f.pass()
+	assert.Equal(t, fs.Node(recreated), f.root.getChildInode("test", "a"))
+}
+
+func TestListingStopsCreatingNodesAtTheCap(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.tracker.maxUnreferenced = 2
+	assert.NotNil(t, f.listed(f.root, "a"))
+	assert.NotNil(t, f.listed(f.root, "b"))
+	assert.Nil(t, f.listed(f.root, "c"))
+	assert.Nil(t, f.root.getChildInode("test", "c"))
+	assert.Equal(t, int64(1), f.tracker.stats.listedSkipped.Load())
+
+	assert.NotNil(t, f.listed(f.root, "a"), "an entry that already has a node is refreshed, not refused")
+}
+
+func TestNodeHandedOutByARequestIsNotDroppedOnExpiry(t *testing.T) {
+	f := newTrackerFixture(t)
+	node := f.listed(f.root, "a")
+	assert.Equal(t, node, f.root.addOrUpdateChildInodeAttrs("test", "a", Attrs{Name: "a", Mode: 0644}))
+
+	f.clock.NotifyTimeElapsed(time.Hour)
+	f.pass()
+	assert.Equal(t, node, f.root.getChildInode("test", "a"))
+	assert.True(t, node.(*FileINode).Register())
+}
+
+func TestTypeChangeReplacesTheNode(t *testing.T) {
+	f := newTrackerFixture(t)
+	file := f.listed(f.root, "a")
+	dir := f.root.addOrUpdateChildInodeAttrs("test", "a", Attrs{Name: "a", Mode: os.ModeDir | 0755})
+	assert.IsType(t, &DirINode{}, dir)
+	assert.False(t, file.(*FileINode).Register())
+	assert.Equal(t, 0, f.tracker.unreferenced.len)
+}
+
+func TestColdSubtreeIsEvictedWithOneRequest(t *testing.T) {
+	f := newTrackerFixture(t)
+	a := f.dir(f.root, "a")
+	b := f.dir(a, "b")
+	f.file(b, "file")
+	hot := f.dir(f.root, "hot")
+
+	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
+	f.tracker.touch(&hot.baseDirNode)
+
+	f.heapLive = 70
+	f.pass()
+	assert.Empty(t, f.invalidated, "no eviction below the start mark")
+
+	f.heapLive = 85
+	f.pass()
+	assert.Equal(t, []invalidation{{f.root, "a"}}, f.invalidated, "the largest subtree that is cold as a whole")
+}
+
+func TestRequestBelowADirectoryKeepsItsAncestorsWarm(t *testing.T) {
+	f := newTrackerFixture(t)
+	a := f.dir(f.root, "a")
+	b := f.dir(a, "b")
+	cold := f.dir(f.root, "cold")
+
+	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
+	f.tracker.touch(&b.baseDirNode)
+
+	f.heapLive = 85
+	f.pass()
+	assert.Equal(t, []invalidation{{f.root, "cold"}}, f.invalidated)
+	assert.Equal(t, f.clock.Now(), a.lastUsed)
+	_ = cold
+}
+
+func TestEvictionContinuesUntilTheStopMark(t *testing.T) {
+	f := newTrackerFixture(t)
+	for i := 0; i < 3; i++ {
+		f.dir(f.root, fmt.Sprintf("d%d", i))
+	}
+	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
+
+	f.heapLive = 85
+	f.pass()
+	f.heapLive = 70
+	f.pass()
+	assert.Len(t, f.invalidated, 2, "between the marks an eviction that started goes on")
+	f.heapLive = 50
+	f.pass()
+	assert.Len(t, f.invalidated, 2)
+}
+
+func TestEvictionWaitsWhileForgetsAreStillArriving(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.dir(f.root, "d")
+	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
+	f.heapLive = 85
+
+	f.tracker.stats.forgotten.Add(forgetsInFlight + 1)
+	f.pass()
+	assert.Empty(t, f.invalidated)
+	f.pass()
+	assert.Len(t, f.invalidated, 1)
+}
+
+func TestWithoutColdDirectoriesTheOldestClosedFilesAreEvicted(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.tracker.dirGrace = 0
+	open := f.file(f.root, "open")
+	open.activeHandles = []*FileHandle{{}}
+	f.file(f.root, "closed")
+	renamed := f.file(f.root, "renamed")
+	f.root.removeChildIfSame("renamed", renamed)
+
+	f.heapLive = 85
+	f.pass()
+	assert.Equal(t, []invalidation{{f.root, "closed"}}, f.invalidated)
+}
+
+func TestNoEvictionWithoutAMemoryLimit(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.tracker.heapLimit = func() uint64 { return 0 }
+	f.dir(f.root, "d")
+	f.clock.NotifyTimeElapsed(f.tracker.dirGrace + time.Second)
+	f.heapLive = 1 << 40
+	f.pass()
+	assert.Empty(t, f.invalidated)
+}
+
+func TestRenamedNodeIsDetachedFromItsNewParent(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	rootNode, _ := fileSystem.Root()
+	root := rootNode.(*DirINode)
+	dst := root.addOrUpdateChildInodeAttrs("test", "dst", Attrs{Name: "dst", Mode: os.ModeDir | 0755}).(*DirINode)
+	file := root.addOrUpdateChildInodeAttrs("test", "old", Attrs{Name: "old", Mode: 0644}).(*FileINode)
+	assert.True(t, file.Register())
+
+	hdfsAccessor.EXPECT().Rename2("/old", "/dst/new", gomock.Any()).Return(nil)
+	assert.Nil(t, root.renameInt(Rename, "old", "new", dst, 0))
+	assert.Equal(t, fs.Node(file), dst.getChildInode("test", "new"))
+
+	file.Unregister()
+	fileSystem.tracker.pass(mockClock.Now())
+	assert.Nil(t, dst.getChildInode("test", "new"))
+}
+
+func TestListingFeedsTheLookupsThatFollow(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	rootNode, _ := fileSystem.Root()
+	root := rootNode.(*DirINode)
+
+	expires := mockClock.Now().Add(CacheAttrsTimeDuration)
+	hdfsAccessor.EXPECT().ReadDir("/").Return([]Attrs{
+		{Name: "a", Mode: 0644, Expires: expires},
+		{Name: "b", Mode: os.ModeDir | 0755, Expires: expires},
+	}, nil)
+	entries, err := root.ReadDirAll(nil)
+	assert.Nil(t, err)
+	assert.Len(t, entries, 2)
+	assert.Equal(t, 2, fileSystem.tracker.unreferenced.len)
+
+	// No Stat is expected on the mock: the listing answers this lookup.
+	node, err := root.Lookup(nil, "a")
+	assert.Nil(t, err)
+	assert.True(t, node.(*FileINode).Register())
+	assert.Equal(t, 1, fileSystem.tracker.unreferenced.len)
+}
+
+func TestNegativeCacheIsBounded(t *testing.T) {
+	f := newTrackerFixture(t)
+	for i := 0; i < 3*maxNegativeCacheEntries; i++ {
+		f.root.addNegativeCacheEntry(fmt.Sprintf("missing-%d", i))
+	}
+	assert.LessOrEqual(t, len(f.root.negativeCache), maxNegativeCacheEntries)
+}
+
+func TestDirEvictionGraceSecsValidation(t *testing.T) {
+	assert.Nil(t, validateDirEvictionGraceSecs(0))
+	assert.Nil(t, validateDirEvictionGraceSecs(minDirEvictionGraceSecs))
+	assert.NotNil(t, validateDirEvictionGraceSecs(minDirEvictionGraceSecs-1))
+	assert.NotNil(t, validateDirEvictionGraceSecs(-1))
+}
+
+func TestCgroupMemoryLimit(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		assert.Nil(t, os.WriteFile(path, []byte(content), 0644))
+		return path
+	}
+	missing := filepath.Join(dir, "missing")
+
+	limit, ok := cgroupMemoryLimit(write("v2", "1073741824\n"))
+	assert.True(t, ok)
+	assert.Equal(t, uint64(1073741824), limit)
+
+	_, ok = cgroupMemoryLimit(write("v2max", "max\n"))
+	assert.False(t, ok)
+
+	limit, ok = cgroupMemoryLimit(missing, write("v1", "536870912\n"))
+	assert.True(t, ok)
+	assert.Equal(t, uint64(536870912), limit)
+
+	_, ok = cgroupMemoryLimit(missing, write("v1unlimited", "9223372036854771712\n"))
+	assert.False(t, ok)
+}
+
+// A listing of a directory at the namenode's entry limit, with no backend.
+func BenchmarkListedNodes(b *testing.B) {
+	const entries = 131072
+	clock := &MockClock{}
+	attrs := make([]Attrs, entries)
+	for i := range attrs {
+		attrs[i] = Attrs{Name: fmt.Sprintf("part-%06d.parquet", i), Mode: 0644, Expires: clock.Now().Add(CacheAttrsTimeDuration)}
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		fileSystem, _ := NewFileSystem(nil, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(clock), clock)
+		fileSystem.tracker.maxUnreferenced = entries
+		rootNode, _ := fileSystem.Root()
+		root := rootNode.(*DirINode)
+		for _, a := range attrs {
+			root.addOrUpdateChild(root, a.Name, a, true)
+		}
+	}
+}

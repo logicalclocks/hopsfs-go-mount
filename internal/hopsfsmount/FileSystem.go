@@ -42,6 +42,7 @@ type FileSystem struct {
 	closeOnUnmountLock        sync.Mutex      // mutex to protect closeOnUnmount
 	virtualRootCollisions     map[string]bool // Configured virtual root names that collide with a real backend entry at the mount root
 	virtualRootCollisionsLock sync.RWMutex    // guards virtualRootCollisions
+	tracker                   *nodeTracker    // which nodes the kernel holds, and removal of the others
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces
@@ -58,7 +59,8 @@ func NewFileSystem(hdfsAccessors []HdfsAccessor, srcDir string, allowedPrefixes 
 		DelaySyncUntilClose: delaySyncUntilClose,
 		RetryPolicy:         retryPolicy,
 		Clock:               clock,
-		SrcDir:              srcDir}
+		SrcDir:              srcDir,
+		tracker:             newNodeTracker(clock)}
 	for _, opt := range opts {
 		if opt == nil {
 			continue
@@ -99,6 +101,14 @@ func (filesystem *FileSystem) Mount(mountPoint string, conf ...fuse.MountOption)
 	}
 	filesystem.Mounted = true
 	return conn, nil
+}
+
+// Serve answers the kernel's requests on conn until the file system is
+// unmounted.
+func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
+	server := fs.New(conn, nil)
+	filesystem.tracker.start(server.InvalidateEntry)
+	return server.Serve(filesystem)
 }
 
 // Unmounts the filesysten (invokes fusermount tool)

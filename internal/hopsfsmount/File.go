@@ -51,6 +51,7 @@ type FileINode struct {
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
+	trackedNode
 }
 
 // Verify that *File implements necesary FUSE interfaces
@@ -58,7 +59,7 @@ var _ fs.Node = (*FileINode)(nil)
 var _ fs.NodeOpener = (*FileINode)(nil)
 var _ fs.NodeFsyncer = (*FileINode)(nil)
 var _ fs.NodeSetattrer = (*FileINode)(nil)
-var _ fs.NodeForgetter = (*FileINode)(nil)
+var _ fs.NodeRegistrar = (*FileINode)(nil)
 
 // Retuns absolute path of the file in HDFS namespace
 func (file *FileINode) AbsolutePath() string {
@@ -70,6 +71,7 @@ func (file *FileINode) AbsolutePath() string {
 func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	file.lockFile()
 	defer file.unlockFile()
+	file.FileSystem.tracker.touch(baseOf(file.Parent))
 
 	// Check fileProxy under fileHandleMutex to avoid race with closeStaging()
 	file.lockFileHandles()
@@ -111,6 +113,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fs.Handle, error) {
 	file.lockFile()
 	defer file.unlockFile()
+	file.FileSystem.tracker.touch(baseOf(file.Parent))
 
 	logger.Debug("Opening file", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.Attrs.Size})
 	handle, err := file.NewFileHandle(true, req.Flags)
@@ -414,15 +417,12 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	return nil
 }
 
-// Responds on FUSE request to forget inode
-// Lock order: fileMutex (2) alone
-func (file *FileINode) Forget() {
-	file.lockFile()
-	defer file.unlockFile()
-	// see comment in Dir.go for Forget handler
-	// ask parent to remove me from the children list
-	// logger.Debug(fmt.Sprintf("Forget for file %s", file.Attrs.Name), nil)
-	// file.Parent.removeChildInode(Forget, file.Attrs.Name)
+func (file *FileINode) Register() bool {
+	return file.FileSystem.tracker.register(&file.trackedNode, false)
+}
+
+func (file *FileINode) Unregister() {
+	file.FileSystem.tracker.unregister(&file.trackedNode)
 }
 
 // Lock order: fileHandleMutex (1) alone
