@@ -1,0 +1,1183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>HOPSFS-445 Eviction Designs</title>
+<style>
+/* Layout: one reading column, figures break out to the full column width, two-up grids stack on phones. */
+:root {
+  --bg: #f7f8fa;
+  --surface: #ffffff;
+  --fg: #171b22;
+  --muted: #5d6673;
+  --line: #dfe3e9;
+  --axis: #b9c0ca;
+  --old: #f47230;      /* the existing branch */
+  --new: #257de0;      /* the proposal */
+  --neutral: #8a93a0;  /* master and reference values */
+  --good: #006c10;
+  --warn: #9a5b00;
+  --font-text: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-head: "Space Grotesk", Inter, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1116; --surface: #181c23; --fg: #ebeef2; --muted: #9aa3af;
+    --line: #2b313b; --axis: #454d59;
+    --old: #e76624; --new: #338ced; --neutral: #7c8591;
+    --good: #53c556; --warn: #e2a33a;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1116; --surface: #181c23; --fg: #ebeef2; --muted: #9aa3af;
+  --line: #2b313b; --axis: #454d59;
+  --old: #e76624; --new: #338ced; --neutral: #7c8591;
+  --good: #53c556; --warn: #e2a33a;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.6 var(--font-text);
+  padding-block: 40px 80px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+main { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 56px; }
+section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+h1, h2, h3 { font-family: var(--font-head); text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: 2rem; }
+h2 { font-size: 1.4rem; }
+h3 { font-size: 1rem; }
+p, ul, ol { margin: 0; max-width: 68ch; }
+ul, ol { padding-left: 1.2em; display: flex; flex-direction: column; gap: 6px; }
+code { font-family: var(--font-mono); font-size: 0.9em; }
+.lead { font-size: 1.1rem; color: var(--muted); }
+.eyebrow { font-size: 0.78rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+figcaption { font-size: 0.88rem; color: var(--muted); max-width: 72ch; }
+.fig-title { font-family: var(--font-head); font-weight: 600; font-size: 1rem; }
+.scroll { overflow-x: auto; }
+svg { display: block; max-width: 100%; height: auto; }
+svg text { font-family: var(--font-text); fill: currentColor; }
+.two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+@media (max-width: 640px) { .two { grid-template-columns: minmax(0, 1fr); } h1 { font-size: 1.6rem; } }
+.tag { display: inline-block; font-size: 0.78rem; font-weight: 600; padding: 1px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+.legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 0.85rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.sw.old { background: var(--old); } .sw.new { background: var(--new); } .sw.neutral { background: var(--neutral); }
+.sw.est { background: repeating-linear-gradient(135deg, var(--new) 0 3px, transparent 3px 6px); border: 1px solid var(--new); }
+
+/* Bar charts: one row per value, bar width is value / max. */
+.bars { display: flex; flex-direction: column; gap: 10px; }
+.bar-group { font-size: 0.85rem; color: var(--muted); margin-top: 6px; }
+.bar-row { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 12px; align-items: center; font-size: 0.88rem; }
+.bar-row .name { color: var(--fg); }
+.track { position: relative; height: 22px; border-left: 1px solid var(--axis); display: flex; align-items: center; gap: 8px; }
+.bar { height: 16px; border-radius: 0 4px 4px 0; min-width: 2px; flex: none; }
+.bar.old { background: var(--old); } .bar.new { background: var(--new); } .bar.neutral { background: var(--neutral); }
+.bar.est { background: repeating-linear-gradient(135deg, var(--new) 0 3px, transparent 3px 6px); border: 1px solid var(--new); border-left: 0; }
+.bar:hover, .bar:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.val { font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--fg); }
+@media (max-width: 520px) { .bar-row { grid-template-columns: minmax(0, 1fr); gap: 2px; } }
+#tip { position: fixed; pointer-events: none; background: var(--fg); color: var(--bg); font-size: 0.8rem; padding: 6px 9px; border-radius: 5px; max-width: 260px; z-index: 20; }
+
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; min-width: 560px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+th { font-family: var(--font-head); font-weight: 600; font-size: 0.82rem; color: var(--muted); }
+td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ok { color: var(--good); font-weight: 600; }
+.open { color: var(--warn); font-weight: 600; }
+pre { margin: 0; padding: 14px 16px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; font: 0.82rem/1.55 var(--font-mono); }
+pre .c { color: var(--muted); }
+.note { border-left: 3px solid var(--axis); padding: 4px 0 4px 14px; color: var(--muted); font-size: 0.92rem; }
+.lifeline { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 10px 12px; align-items: center; font-size: 0.88rem; }
+.life-track { height: 26px; border-radius: 4px; background: repeating-linear-gradient(90deg, transparent 0 calc(10% - 1px), var(--line) calc(10% - 1px) 10%); border: 1px solid var(--line); position: relative; overflow: hidden; }
+.life-fill { position: absolute; inset: 0 auto 0 0; display: flex; align-items: center; padding-left: 8px; color: #fff; font-size: 0.78rem; white-space: nowrap; }
+.life-fill.dark-ink { color: var(--fg); }
+.gauge { position: relative; height: 26px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); overflow: hidden; }
+.gauge-fill { position: absolute; inset: 0 auto 0 0; background: var(--old); }
+.gauge i { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--fg); }
+.gauge-labels { position: relative; height: 1.4em; font-size: 0.8rem; color: var(--muted); }
+.gauge-labels span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.gauge-labels span.end { transform: translateX(-100%); }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <section>
+    <span class="eyebrow">HOPSFS-445 &middot; HopsFS mount memory &middot; 2026-11-27, revised 2026-11-30</span>
+    <h1>Why the mount runs out of memory, and a simpler way to stop it</h1>
+    <p class="lead">This page explains the fix for HOPSFS-445 on branch <code>HOPSFS-445-new</code> (commit <code>8e65f20</code> of <code>hopsfs-go-mount</code>, <code>f8c4371</code> of the <code>fuse</code> library) and compares it with what is released today (master) and with the earlier fix on the existing branch.</p>
+    <ul>
+      <li><strong>Sections 1 to 5:</strong> the problem, the idea, the data structures and what the mount does when memory runs short, with timing diagrams.</li>
+      <li><strong>Sections 6 to 10:</strong> how it differs from the existing branch, and why directories are never evicted.</li>
+      <li><strong>Section 11:</strong> <code>node_tracker.go</code> step by step, for a reader new to the code.</li>
+      <li><strong>Sections 12 to 14:</strong> what was measured on a cluster, the settings and known limits, and a guide for the reviewer.</li>
+    </ul>
+    <p class="note">The design changed once during testing. Its first version freed whole directories under memory pressure. A cluster test showed what that does to a program standing in such a directory (section 9), and it was replaced: the mount now frees files only, and refuses new work with "cannot allocate memory" when that is not enough.</p>
+  </section>
+</header>
+
+<section>
+  <h2>1. The problem in one picture</h2>
+  <p>When a program reads files through the mount, three parties are involved. The Linux kernel asks questions, the mount answers them, and the namenode holds the real file system. To avoid asking the namenode every time, the mount remembers each file and directory it has seen as a small object called a <strong>node</strong>.</p>
+  <figure>
+    <div class="fig-title">On master, the mount's memory of nodes only grows</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 210" width="760" role="img" aria-label="The kernel sends requests to the mount, the mount asks the namenode and stores a node per entry in its children maps. Nothing removes nodes.">
+      <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+      <rect x="20" y="50" width="170" height="90" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="105" y="88" text-anchor="middle" font-size="14" font-weight="600">Linux kernel</text>
+      <text x="105" y="108" text-anchor="middle" font-size="12">ls, stat, open</text>
+      <rect x="295" y="20" width="170" height="170" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="380" y="46" text-anchor="middle" font-size="14" font-weight="600">HopsFS mount</text>
+      <rect x="315" y="62" width="130" height="112" rx="4" fill="var(--old)" fill-opacity="0.16" stroke="var(--old)" stroke-width="1.5"/>
+      <text x="380" y="84" text-anchor="middle" font-size="12" font-weight="600">children maps</text>
+      <text x="380" y="104" text-anchor="middle" font-size="12">one node per</text>
+      <text x="380" y="120" text-anchor="middle" font-size="12">entry ever seen</text>
+      <text x="380" y="146" text-anchor="middle" font-size="12">about 565 bytes</text>
+      <text x="380" y="162" text-anchor="middle" font-size="12">each (measured)</text>
+      <rect x="570" y="50" width="170" height="90" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="655" y="88" text-anchor="middle" font-size="14" font-weight="600">Namenode</text>
+      <text x="655" y="108" text-anchor="middle" font-size="12">the real file system</text>
+      <line x1="190" y1="80" x2="293" y2="80" stroke="currentColor" stroke-width="1.5" marker-end="url(#a1)"/>
+      <text x="242" y="72" text-anchor="middle" font-size="12">requests</text>
+      <line x1="293" y1="116" x2="192" y2="116" stroke="currentColor" stroke-width="1.5" marker-end="url(#a1)"/>
+      <text x="242" y="134" text-anchor="middle" font-size="12">answers</text>
+      <line x1="465" y1="80" x2="568" y2="80" stroke="currentColor" stroke-width="1.5" marker-end="url(#a1)"/>
+      <text x="517" y="72" text-anchor="middle" font-size="12">list, stat</text>
+      <line x1="568" y1="116" x2="467" y2="116" stroke="currentColor" stroke-width="1.5" marker-end="url(#a1)"/>
+      <text x="517" y="134" text-anchor="middle" font-size="12">entries</text>
+    </svg>
+    </div>
+    <figcaption>Every listing adds a node for each entry, and every lookup adds one too. Master has no code that removes a node, so a sidecar with a 1 Gi limit is killed after roughly 1 million distinct entries.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>2. How do we know a node is safe to remove?</h2>
+  <p>The kernel can only use a node it has been told about. It learns about a node in the answer to a lookup, and it says so when it is finished with it (a message called FORGET). A small library between the kernel and the mount keeps this count. A plain listing gives the kernel names only, so a node that was listed but never looked up is unknown to the kernel.</p>
+  <figure>
+    <div class="fig-title">The proposal adds two notifications from the library to the mount</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 190" width="760" role="img" aria-label="The library tells the mount with Register when the kernel receives a node and with Unregister when the kernel forgets it.">
+      <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker>
+      <marker id="a2n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--new)"/></marker></defs>
+      <rect x="20" y="30" width="170" height="130" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="105" y="90" text-anchor="middle" font-size="14" font-weight="600">Linux kernel</text>
+      <text x="105" y="110" text-anchor="middle" font-size="12">uses nodes by ID</text>
+      <rect x="295" y="30" width="170" height="130" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="380" y="82" text-anchor="middle" font-size="14" font-weight="600">FUSE library</text>
+      <text x="380" y="102" text-anchor="middle" font-size="12">counts the kernel's</text>
+      <text x="380" y="118" text-anchor="middle" font-size="12">references per node</text>
+      <rect x="570" y="30" width="170" height="130" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="655" y="82" text-anchor="middle" font-size="14" font-weight="600">Mount</text>
+      <text x="655" y="102" text-anchor="middle" font-size="12">records a state</text>
+      <text x="655" y="118" text-anchor="middle" font-size="12">on each node</text>
+      <line x1="293" y1="62" x2="192" y2="62" stroke="currentColor" stroke-width="1.5" marker-end="url(#a2)"/>
+      <text x="242" y="54" text-anchor="middle" font-size="12">lookup answer</text>
+      <line x1="190" y1="130" x2="293" y2="130" stroke="currentColor" stroke-width="1.5" marker-end="url(#a2)"/>
+      <text x="242" y="148" text-anchor="middle" font-size="12">FORGET</text>
+      <line x1="465" y1="62" x2="568" y2="62" stroke="var(--new)" stroke-width="2" marker-end="url(#a2n)"/>
+      <text x="517" y="54" text-anchor="middle" font-size="12" font-weight="600">Register()</text>
+      <line x1="465" y1="130" x2="568" y2="130" stroke="var(--new)" stroke-width="2" marker-end="url(#a2n)"/>
+      <text x="517" y="148" text-anchor="middle" font-size="12" font-weight="600">Unregister()</text>
+    </svg>
+    </div>
+    <figcaption>The two blue arrows are the whole change to the library. They happen while the library holds its own lock, so the mount's view can never disagree with the library's count. The existing branch adds 573 lines to the library instead.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>3. The proposal: every node has one of three states</h2>
+  <p>The mount keeps its nodes where they are today. Each node carries a state, and one background worker removes nodes based on that state. There is no second store of data.</p>
+  <figure>
+    <div class="fig-title">The life of a node</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 228" width="760" role="img" aria-label="A node starts unreferenced when a listing creates it, becomes referenced when the kernel looks it up, and becomes dead on FORGET or when it is older than 5 seconds or over the cap. Dead nodes are removed from the map.">
+      <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+      <path d="M150,100 C150,18 620,18 620,98" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
+      <text x="385" y="68" text-anchor="middle" font-size="12">older than 5 s, or the list is over its cap</text>
+      <rect x="20" y="100" width="170" height="70" rx="6" fill="var(--neutral)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.5"/>
+      <text x="105" y="130" text-anchor="middle" font-size="14" font-weight="600">Unreferenced</text>
+      <text x="105" y="150" text-anchor="middle" font-size="12">kernel does not know it</text>
+      <rect x="295" y="100" width="170" height="70" rx="6" fill="var(--new)" fill-opacity="0.18" stroke="var(--new)" stroke-width="1.5"/>
+      <text x="380" y="130" text-anchor="middle" font-size="14" font-weight="600">Referenced</text>
+      <text x="380" y="150" text-anchor="middle" font-size="12">kernel holds it: kept</text>
+      <rect x="570" y="100" width="170" height="70" rx="6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 4"/>
+      <text x="655" y="130" text-anchor="middle" font-size="14" font-weight="600">Dead</text>
+      <text x="655" y="150" text-anchor="middle" font-size="12">never handed out again</text>
+      <line x1="190" y1="135" x2="293" y2="135" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
+      <text x="242" y="126" text-anchor="middle" font-size="12">lookup</text>
+      <text x="242" y="153" text-anchor="middle" font-size="11">Register()</text>
+      <line x1="465" y1="135" x2="568" y2="135" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
+      <text x="517" y="126" text-anchor="middle" font-size="12">FORGET</text>
+      <text x="517" y="153" text-anchor="middle" font-size="11">Unregister()</text>
+      <line x1="60" y1="200" x2="60" y2="172" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
+      <text x="72" y="204" font-size="12">created by a listing</text>
+      <line x1="335" y1="200" x2="335" y2="172" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
+      <text x="347" y="204" font-size="12">created by mkdir or create</text>
+      <line x1="610" y1="172" x2="610" y2="200" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
+      <text x="622" y="204" font-size="12">removed, memory freed</text>
+    </svg>
+    </div>
+    <figcaption>A referenced node is never removed by the mount on its own. When memory runs short, the mount asks the kernel to give up nodes it is not using and waits for the FORGET. Section 5 describes which ones.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>4. The data structures</h2>
+  <p>Nothing that exists on master is replaced. Three small things are added: a few fields on every node, one tracker object for the whole mount, and two notifications from the library.</p>
+
+  <h3>4.1 What master already has (unchanged)</h3>
+  <ul>
+    <li><strong>Directory node:</strong> its attributes, a pointer to its parent, and a <code>children</code> map from name to child node.</li>
+    <li><strong>File node:</strong> its attributes, a pointer to its parent, and its open handles.</li>
+    <li><strong>Attributes:</strong> size, mode, owner, times, and an expiry stamp set to "now + 5 s" when they arrive from the namenode.</li>
+    <li><strong>In the library:</strong> a table from kernel ID to node, with a reference count per node.</li>
+  </ul>
+
+  <h3>4.2 Added to every node</h3>
+<pre><span class="c">// Embedded in the file node and in each directory node type.</span>
+type trackedNode struct {
+    state      nodeState     <span class="c">// one of the four values below</span>
+    owner      fs.Node       <span class="c">// the node these fields belong to</span>
+    parent     *baseDirNode  <span class="c">// the directory whose map holds it</span>
+    name       string        <span class="c">// its name in that map</span>
+    list       *nodeList     <span class="c">// which of the tracker's lists it is on, if any</span>
+    prev, next *trackedNode  <span class="c">// position in that list</span>
+    expires    time.Time     <span class="c">// unreferenced nodes: when the worker drops them</span>
+}
+
+const (
+    stateNew           <span class="c">// made by lookup, mkdir or create; on its way to the kernel</span>
+    stateUnreferenced  <span class="c">// made by a listing; the kernel does not know it</span>
+    stateReferenced    <span class="c">// the kernel holds an ID for it</span>
+    stateDead          <span class="c">// retired; never handed out again</span>
+)</pre>
+  <p>Section 3 showed three states. <code>stateNew</code> is a short-lived fourth value for a node that is being handed to the kernel right now: it lasts from the moment a request creates the node until the library calls <code>Register</code>, normally well under a millisecond.</p>
+  <p>The <code>prev</code> and <code>next</code> pointers live on the node itself, so taking a node off a list needs no search and no extra allocation. <code>parent</code> and <code>name</code> duplicate what the node already knows, so the worker can find a node's map entry without reading fields that a rename may be changing. <code>expires</code> is a copy of the expiry stamp of the attributes, for the same reason.</p>
+  <p>Measured in a benchmark of the first version: a listing of 131,072 entries takes 28 ms to turn into nodes and allocates 594 bytes per entry, including the map. So the cap on unreferenced nodes, 400,000 by default (<code>-maxUnreferencedNodes</code>), costs up to about 240 MB.</p>
+
+  <h3>4.3 One tracker for the whole mount</h3>
+<pre>type nodeTracker struct {
+    mu           sync.Mutex      <span class="c">// protects everything below and every node's state</span>
+    unreferenced nodeList        <span class="c">// listed nodes, oldest first; capped by -maxUnreferencedNodes</span>
+    files        nodeList        <span class="c">// referenced files, oldest first</span>
+    dirs         int             <span class="c">// how many directories the kernel holds, for the log</span>
+    dead         []*trackedNode  <span class="c">// waiting to be detached from their parent's map</span>
+
+    evicting     atomic.Bool     <span class="c">// live heap is above the eviction mark</span>
+    refusing     atomic.Bool     <span class="c">// new nodes are refused with ENOMEM</span>
+}</pre>
+  <p>A <code>nodeList</code> is a plain doubly linked list with a length. Both lists are in the order nodes were added, so the oldest node is always at the front. Directories are on no list: the mount never chooses one for eviction, it only counts them.</p>
+
+  <figure>
+    <div class="fig-title">How the pieces point at each other</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 262" width="760" role="img" aria-label="A directory node's children map points to four file nodes. Two are referenced and chained in the referenced files list, two are unreferenced and chained in the unreferenced list. Each list runs from its oldest node at the front to its newest at the back.">
+      <defs><marker id="a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+      <rect x="250" y="14" width="260" height="62" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <text x="380" y="40" text-anchor="middle" font-size="13" font-weight="600">Directory node "data"</text>
+      <text x="380" y="60" text-anchor="middle" font-size="12">children map: name to node</text>
+      <line x1="300" y1="76" x2="100" y2="136" stroke="currentColor" stroke-width="1.2" marker-end="url(#a8)"/>
+      <line x1="350" y1="76" x2="284" y2="136" stroke="currentColor" stroke-width="1.2" marker-end="url(#a8)"/>
+      <line x1="410" y1="76" x2="462" y2="136" stroke="currentColor" stroke-width="1.2" marker-end="url(#a8)"/>
+      <line x1="460" y1="76" x2="646" y2="136" stroke="currentColor" stroke-width="1.2" marker-end="url(#a8)"/>
+      <rect x="20" y="138" width="150" height="66" rx="6" fill="var(--new)" fill-opacity="0.18" stroke="var(--new)" stroke-width="1.5"/>
+      <text x="95" y="162" text-anchor="middle" font-size="13" font-weight="600">a.csv</text>
+      <text x="95" y="182" text-anchor="middle" font-size="12">referenced</text>
+      <rect x="205" y="138" width="150" height="66" rx="6" fill="var(--new)" fill-opacity="0.18" stroke="var(--new)" stroke-width="1.5"/>
+      <text x="280" y="162" text-anchor="middle" font-size="13" font-weight="600">b.csv</text>
+      <text x="280" y="182" text-anchor="middle" font-size="12">referenced</text>
+      <rect x="390" y="138" width="150" height="66" rx="6" fill="var(--neutral)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.5"/>
+      <text x="465" y="158" text-anchor="middle" font-size="13" font-weight="600">c.csv</text>
+      <text x="465" y="176" text-anchor="middle" font-size="12">unreferenced</text>
+      <text x="465" y="194" text-anchor="middle" font-size="11">expires in 2 s</text>
+      <rect x="575" y="138" width="150" height="66" rx="6" fill="var(--neutral)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.5"/>
+      <text x="650" y="158" text-anchor="middle" font-size="13" font-weight="600">d.csv</text>
+      <text x="650" y="176" text-anchor="middle" font-size="12">unreferenced</text>
+      <text x="650" y="194" text-anchor="middle" font-size="11">expires in 5 s</text>
+      <line x1="172" y1="171" x2="203" y2="171" stroke="var(--new)" stroke-width="2"/>
+      <line x1="542" y1="171" x2="573" y2="171" stroke="currentColor" stroke-width="2"/>
+      <text x="95" y="224" text-anchor="middle" font-size="11">front (oldest)</text>
+      <text x="280" y="224" text-anchor="middle" font-size="11">back (newest)</text>
+      <text x="465" y="224" text-anchor="middle" font-size="11">front (oldest)</text>
+      <text x="650" y="224" text-anchor="middle" font-size="11">back (newest)</text>
+      <text x="187" y="248" text-anchor="middle" font-size="12" font-weight="600">referenced files list</text>
+      <text x="557" y="248" text-anchor="middle" font-size="12" font-weight="600">unreferenced list</text>
+    </svg>
+    </div>
+    <figcaption>The lists hold no copies. They are extra links between the same node objects that the <code>children</code> maps already point to. A node is on at most one list at a time. Directory nodes and new nodes are on none.</figcaption>
+  </figure>
+
+  <h3>4.4 What each event does to them</h3>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Event</th><th>Change</th><th>Cost</th></tr></thead>
+      <tbody>
+        <tr><td>A listing returns N entries</td><td>N nodes are created as <em>unreferenced</em> and appended to the back of the unreferenced list in one step. If the list is at its cap, the remaining entries get no node.</td><td>N</td></tr>
+        <tr><td>Lookup, mkdir or create makes a node</td><td>The node starts as <em>new</em>, on no list, so the worker cannot touch it.</td><td>1</td></tr>
+        <tr><td>The kernel receives a node (<code>Register</code>)</td><td>State becomes <em>referenced</em>. An unreferenced node is unlinked from its list. A file is appended to the referenced files list. A <em>dead</em> node is refused, and the library runs the lookup again.</td><td>1</td></tr>
+        <tr><td>The kernel forgets a node (<code>Unregister</code>)</td><td>State becomes <em>dead</em>. The node is unlinked from the files list and added to the dead queue.</td><td>1</td></tr>
+        <tr><td>Worker, twice per second: timeout</td><td>Looks at the front of the unreferenced list. While the front node's expiry stamp is in the past, it is unlinked, marked <em>dead</em> and queued. Stops at the first node that has not expired.</td><td>number expired</td></tr>
+        <tr><td>Worker: live heap above the eviction mark (65%)</td><td>Takes up to 2,000 files from the front of the files list and moves them to the back. A file with an open handle, or whose name now belongs to another node, is skipped. For the others the kernel is asked to drop them, one request per file.</td><td>up to 2,000 kernel calls per pass</td></tr>
+        <tr><td>Worker: live heap above the refusal mark (85%)</td><td>Sets the <code>refusing</code> flag. While it is set, a lookup of a name the mount holds no node for, a listing, create and mkdir fail with <code>ENOMEM</code>. The flag is cleared when the live heap is back below the eviction mark.</td><td>1 flag</td></tr>
+        <tr><td>Worker: under pressure</td><td>Runs a Go garbage collection every 5 seconds, and every second while refusing, so that the live heap figure is current.</td><td>1 collection</td></tr>
+        <tr><td>Worker: cleanup</td><td>For each node in the dead queue, deletes the parent's map entry if it still points to this exact node, and releases the map when it becomes empty.</td><td>number dead</td></tr>
+        <tr><td>A request finds a dead node in a map</td><td>Treats the name as absent and creates a fresh node.</td><td>1</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>No step scans a whole list or a whole map. An idle pass of the worker is one comparison.</figcaption>
+  </figure>
+
+  <h3>4.5 The change in the library</h3>
+<pre><span class="c">// Optional. A node that implements it is told about the kernel's references.</span>
+type NodeRegistrar interface {
+    Register() bool  <span class="c">// before the kernel gets an ID; false means "retired, look it up again"</span>
+    Unregister()     <span class="c">// the kernel's last reference is gone</span>
+}</pre>
+  <p>Both are called while the library holds the lock on its own table. That is what makes the mount's state and the library's reference count change together.</p>
+
+  <h3>4.6 Locking</h3>
+  <ul>
+    <li><strong>One new lock,</strong> <code>nodeTracker.mu</code>. It is always the last lock taken: no other lock is requested while it is held, so it cannot be part of a deadlock.</li>
+    <li><strong>Calls to the kernel</strong> ("please drop this file") and changes to a parent's map are made after the worker has released it.</li>
+    <li><strong>Per-directory locks</strong> stay as on master.</li>
+  </ul>
+  <p class="note">This section matches the code in <code>hopsfs-go-mount/internal/hopsfsmount/node_tracker.go</code> and <code>fuse/fs/serve.go</code> on branch <code>HOPSFS-445-new</code>. Two smaller points from the code: a directory's "name does not exist" cache is emptied when it reaches 1,024 names, and a <em>new</em> node whose answer never reaches the kernel is removed by the existing error handling when the backend reports the name gone, which has no test of its own yet.</p>
+</section>
+
+<section>
+  <h2>5. Giving memory back: files only, and saying no when that is not enough</h2>
+  <p>Unreferenced nodes are handled by the 5-second timeout. That leaves the nodes the kernel holds, which after a large walk is nearly all of them. The mount does nothing about those while memory is fine. When memory runs short it acts in two steps, at two marks.</p>
+
+  <figure>
+    <div class="fig-title">The two marks</div>
+    <div class="gauge" role="img" aria-label="A memory gauge. Above 65 percent of the soft memory limit the mount asks the kernel to give up closed files. Above 85 percent it refuses requests that need a new node.">
+      <div class="gauge-fill" style="width:72%;background:var(--new)"></div>
+      <i style="left:65%"></i><i style="left:85%"></i>
+    </div>
+    <div class="gauge-labels">
+      <span style="left:65%">evict files: 65%</span>
+      <span style="left:85%">refuse: 85%</span>
+      <span style="left:100%" class="end">soft limit</span>
+    </div>
+    <figcaption>The bar is the memory the mount's own data occupies, measured after Go's garbage collection so that short-lived data does not count (the "live heap"). The soft limit is 65% of the container's memory limit, so 698 MB in a 1 Gi sidecar. The example shows 72%: files are being evicted, nothing is refused.</figcaption>
+  </figure>
+
+  <ol>
+    <li><strong>Above the eviction mark, closed files go, oldest first.</strong> Every half second the mount asks the kernel to drop up to 2,000 files, one request per file. The kernel answers each with a FORGET and the node is freed. A program that uses such a file again costs one more request to the namenode, nothing else.</li>
+    <li><strong>Files that are open stay.</strong> The mount skips them.</li>
+    <li><strong>Directories are never given up.</strong> Section 9 explains why. A directory node stays until the kernel forgets it on its own. At about 700 bytes per node, a 1 Gi sidecar reaches the eviction mark at roughly 650,000 directories held at once.</li>
+    <li><strong>Above the refusal mark, new work is refused.</strong> A request that needs a new node fails with <code>ENOMEM</code> ("cannot allocate memory"): a lookup of a name the mount holds no node for, a directory listing, create and mkdir. Entries the mount already holds and open files keep working. The refusal ends when the live heap is back below the eviction mark.</li>
+    <li><strong>The measurement is kept fresh.</strong> The live heap only changes when Go collects garbage, and a mount that refuses new work allocates nothing. So under pressure the mount runs a collection itself: every 5 seconds while evicting, every second while refusing.</li>
+    <li><strong>The marks are settings:</strong> <code>-evictNodesMemoryPercent</code> (65) and <code>-refuseNodesMemoryPercent</code> (85; 100 turns refusal off). Without a container memory limit and without <code>GOMEMLIMIT</code> there is no eviction and no refusal.</li>
+  </ol>
+<!-- gen:pressure-diagrams -->
+  <figure>
+    <div class="fig-title">The three states of the mount</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 210" width="760" role="img" aria-label="Three states of the mount. Normal becomes evicting above 65 percent of the memory budget and returns below it. Evicting becomes refusing above 85 percent. Refusing ends only when memory is back below 65 percent.">
+    <defs><marker id="z1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker><marker id="z1n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--new)"/></marker></defs>
+    <rect x="20" y="50" width="180" height="84" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <text x="110" y="80" text-anchor="middle" font-size="14" font-weight="600">Normal</text>
+    <text x="110" y="101" text-anchor="middle" font-size="12">the kernel keeps</text>
+    <text x="110" y="117" text-anchor="middle" font-size="12">what it wants</text>
+    <rect x="290" y="50" width="180" height="84" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <text x="380" y="80" text-anchor="middle" font-size="14" font-weight="600">Evicting</text>
+    <text x="380" y="101" text-anchor="middle" font-size="12">closed files are dropped,</text>
+    <text x="380" y="117" text-anchor="middle" font-size="12">2,000 per pass</text>
+    <rect x="560" y="50" width="180" height="84" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <text x="650" y="80" text-anchor="middle" font-size="14" font-weight="600">Refusing</text>
+    <text x="650" y="101" text-anchor="middle" font-size="12">new nodes get ENOMEM,</text>
+    <text x="650" y="117" text-anchor="middle" font-size="12">eviction continues</text>
+    <line x1="200" y1="76" x2="288" y2="76" stroke="currentColor" stroke-width="1.5" marker-end="url(#z1)"/>
+    <text x="244" y="68" text-anchor="middle" font-size="12">above 65%</text>
+    <line x1="290" y1="110" x2="202" y2="110" stroke="currentColor" stroke-width="1.5" marker-end="url(#z1)"/>
+    <text x="244" y="128" text-anchor="middle" font-size="12">below 65%</text>
+    <line x1="470" y1="76" x2="558" y2="76" stroke="currentColor" stroke-width="1.5" marker-end="url(#z1)"/>
+    <text x="514" y="68" text-anchor="middle" font-size="12">above 85%</text>
+    <path d="M650,134 V176 H110 V136" fill="none" stroke="var(--new)" stroke-width="2" marker-end="url(#z1n)"/>
+    <text x="380" y="196" text-anchor="middle" font-size="12" font-weight="600">only when back below 65%</text>
+    </svg>
+    </div>
+    <figcaption>The way back from refusing does not stop at the 85% mark. New nodes are refused until memory is below the 65% mark again, so the mount does not flip between accepting and refusing around one threshold.</figcaption>
+  </figure>
+  <figure>
+    <div class="fig-title">Six seconds under memory pressure</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 330" width="760" role="img" aria-label="Timeline of six seconds under memory pressure. The worker runs a pass every half second. Each pass asks the kernel to drop up to 2,000 files, the FORGET answers arrive shortly after, and the dead nodes are removed on the following pass. A collection is forced every five seconds, and only then does the memory reading change.">
+    <text x="10" y="52" font-size="12">Worker pass</text>
+    <line x1="170" y1="48" x2="722" y2="48" stroke="var(--line)" stroke-width="1"/>
+    <text x="10" y="102" font-size="12">Asks the kernel</text>
+    <line x1="170" y1="98" x2="722" y2="98" stroke="var(--line)" stroke-width="1"/>
+    <text x="10" y="152" font-size="12">FORGETs arrive</text>
+    <line x1="170" y1="148" x2="722" y2="148" stroke="var(--line)" stroke-width="1"/>
+    <text x="10" y="202" font-size="12">Dead nodes removed</text>
+    <line x1="170" y1="198" x2="722" y2="198" stroke="var(--line)" stroke-width="1"/>
+    <text x="10" y="252" font-size="12">Forced collection</text>
+    <line x1="170" y1="248" x2="722" y2="248" stroke="var(--line)" stroke-width="1"/>
+    <rect x="165.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="170.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="182.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="211.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="216.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="228.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="211.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="257.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="262.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="274.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="257.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="303.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="308.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="320.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="303.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="349.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="354.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="366.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="349.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="395.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="400.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="412.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="395.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="441.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="446.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="458.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="441.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="487.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="492.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="504.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="487.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="533.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="538.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="550.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="533.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="579.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="584.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="596.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="579.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="625.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="630.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="642.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="625.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="671.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="676.0" y="91" width="24" height="14" rx="2" fill="var(--new)" fill-opacity="0.45"/>
+    <rect x="688.0" y="141" width="28" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <rect x="671.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="717.0" y="39" width="10" height="18" rx="2" fill="var(--new)"/>
+    <rect x="717.0" y="189" width="10" height="18" rx="2" fill="none" stroke="var(--new)" stroke-width="2"/>
+    <rect x="165.0" y="239" width="10" height="18" rx="2" fill="currentColor"/>
+    <rect x="625.0" y="239" width="10" height="18" rx="2" fill="currentColor"/>
+    <text x="182" y="252" font-size="12">memory reading updated</text>
+    <path d="M175,270 V276 H625 V270" fill="none" stroke="currentColor" stroke-width="1.2"/>
+    <text x="400" y="292" text-anchor="middle" font-size="12">10 passes act on the same reading: at most 20,000 files</text>
+    <line x1="170" y1="304" x2="722" y2="304" stroke="var(--axis)" stroke-width="1"/>
+    <line x1="170" y1="304" x2="170" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="170" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">0 s</text>
+    <line x1="262" y1="304" x2="262" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="262" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">1 s</text>
+    <line x1="354" y1="304" x2="354" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="354" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">2 s</text>
+    <line x1="446" y1="304" x2="446" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="446" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">3 s</text>
+    <line x1="538" y1="304" x2="538" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="538" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">4 s</text>
+    <line x1="630" y1="304" x2="630" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="630" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">5 s</text>
+    <line x1="722" y1="304" x2="722" y2="309" stroke="var(--axis)" stroke-width="1"/>
+    <text x="722" y="324" text-anchor="middle" font-size="11" fill-opacity="0.75">6 s</text>
+    </svg>
+    </div>
+    <figcaption>The worker runs every half second. A pass asks the kernel for at most 2,000 files and returns. It does not wait for the answers and does not loop until memory is low enough: what it frees only shows in the memory reading after Go's next collection, which the worker forces every 5 seconds under pressure (every second while refusing). The ceiling is therefore 4,000 files per second.</figcaption>
+  </figure>
+  <figure>
+    <div class="fig-title">One eviction, from request to freed node</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 300" width="760" role="img" aria-label="Sequence of one file eviction. The worker calls InvalidateEntry in the library, the library notifies the kernel, the kernel drops its cached name and releases the file, sends FORGET to the library, the library calls Unregister on the mount, the node is marked dead and removed on the next pass.">
+    <defs><marker id="q1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker><marker id="q1n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--new)"/></marker></defs>
+    <rect x="30" y="14" width="180" height="34" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <text x="120" y="36" text-anchor="middle" font-size="13" font-weight="600">Mount (worker)</text>
+    <line x1="120" y1="48" x2="120" y2="288" stroke="var(--axis)" stroke-width="1" stroke-dasharray="4 4"/>
+    <rect x="290" y="14" width="180" height="34" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <text x="380" y="36" text-anchor="middle" font-size="13" font-weight="600">FUSE library</text>
+    <line x1="380" y1="48" x2="380" y2="288" stroke="var(--axis)" stroke-width="1" stroke-dasharray="4 4"/>
+    <rect x="550" y="14" width="180" height="34" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
+    <text x="640" y="36" text-anchor="middle" font-size="13" font-weight="600">Linux kernel</text>
+    <line x1="640" y1="48" x2="640" y2="288" stroke="var(--axis)" stroke-width="1" stroke-dasharray="4 4"/>
+    <line x1="120" y1="86" x2="377" y2="86" stroke="currentColor" stroke-width="1.5" marker-end="url(#q1)"/>
+    <text x="250" y="78" text-anchor="middle" font-size="12">1. InvalidateEntry(directory, name)</text>
+    <line x1="380" y1="120" x2="637" y2="120" stroke="currentColor" stroke-width="1.5" marker-end="url(#q1)"/>
+    <text x="510" y="112" text-anchor="middle" font-size="12">2. notification: drop this entry</text>
+    <text x="630" y="152" text-anchor="end" font-size="12">3. drops its cached name and,</text>
+    <text x="630" y="168" text-anchor="end" font-size="12">if nothing uses the file, the file itself</text>
+    <line x1="640" y1="204" x2="383" y2="204" stroke="currentColor" stroke-width="1.5" marker-end="url(#q1)"/>
+    <text x="510" y="196" text-anchor="middle" font-size="12">4. FORGET(node ID)</text>
+    <line x1="380" y1="238" x2="123" y2="238" stroke="var(--new)" stroke-width="2" marker-end="url(#q1n)"/>
+    <text x="250" y="230" text-anchor="middle" font-size="12" font-weight="600">5. Unregister()</text>
+    <text x="130" y="264" font-size="12">6. node marked dead; the next pass</text>
+    <text x="130" y="280" font-size="12">removes it from its directory</text>
+    </svg>
+    </div>
+    <figcaption>Steps 1 to 3 are a request to the kernel, not a deletion: the kernel only lets go of what nothing is using. The node is freed by steps 4 to 6, the same path as a FORGET the kernel sends on its own. An open file is never sent in step 1.</figcaption>
+  </figure>
+<!-- /gen:pressure-diagrams -->
+  <p class="note">Refusing is the last resort that replaces the crash. On master the sidecar is killed at this point and every process in the pod loses the mount. Here one request gets an error, the mount stays up, and it accepts work again by itself once memory is back under the first mark.</p>
+</section>
+
+<section>
+  <h2>6. What is different from the existing branch</h2>
+  <p>The existing branch works: no sidecar was killed in the large test. The concern is how many separate mechanisms it needs, each with its own rules and its own guards against the others.</p>
+  <div class="two">
+    <figure>
+      <div class="fig-title">Existing branch <span class="tag">three stores, three guards</span></div>
+      <svg viewBox="0 0 360 270" width="360" role="img" aria-label="On the existing branch a listing fills a separate listing cache, lookups fill the children map and a negative cache queue, and an evictor, name claims and a lock per node guard the children map.">
+        <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <rect x="20" y="12" width="140" height="30" rx="15" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="90" y="32" text-anchor="middle" font-size="12">listing (ls)</text>
+        <rect x="200" y="12" width="140" height="30" rx="15" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="270" y="32" text-anchor="middle" font-size="12">lookup (stat, open)</text>
+        <line x1="80" y1="42" x2="64" y2="98" stroke="currentColor" stroke-width="1.3" marker-end="url(#a4)"/>
+        <line x1="255" y1="42" x2="192" y2="98" stroke="currentColor" stroke-width="1.3" marker-end="url(#a4)"/>
+        <line x1="285" y1="42" x2="296" y2="98" stroke="currentColor" stroke-width="1.3" marker-end="url(#a4)"/>
+        <rect x="10" y="100" width="106" height="52" rx="4" fill="var(--old)" fill-opacity="0.16" stroke="var(--old)" stroke-width="1.5"/>
+        <text x="63" y="122" text-anchor="middle" font-size="12" font-weight="600">Listing cache</text>
+        <text x="63" y="140" text-anchor="middle" font-size="11">byte budget, TTL</text>
+        <rect x="127" y="100" width="106" height="52" rx="4" fill="var(--old)" fill-opacity="0.16" stroke="var(--old)" stroke-width="1.5"/>
+        <text x="180" y="122" text-anchor="middle" font-size="12" font-weight="600">children maps</text>
+        <text x="180" y="140" text-anchor="middle" font-size="11">looked-up nodes</text>
+        <rect x="244" y="100" width="106" height="52" rx="4" fill="var(--old)" fill-opacity="0.16" stroke="var(--old)" stroke-width="1.5"/>
+        <text x="297" y="122" text-anchor="middle" font-size="12" font-weight="600">Negative cache</text>
+        <text x="297" y="140" text-anchor="middle" font-size="11">expiry queue</text>
+        <line x1="63" y1="206" x2="150" y2="155" stroke="currentColor" stroke-width="1.3" marker-end="url(#a4)"/>
+        <line x1="180" y1="206" x2="180" y2="155" stroke="currentColor" stroke-width="1.3" marker-end="url(#a4)"/>
+        <line x1="297" y1="206" x2="210" y2="155" stroke="currentColor" stroke-width="1.3" marker-end="url(#a4)"/>
+        <rect x="10" y="208" width="106" height="52" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="63" y="230" text-anchor="middle" font-size="12" font-weight="600">Evictor</text>
+        <text x="63" y="248" text-anchor="middle" font-size="11">file cap</text>
+        <rect x="127" y="208" width="106" height="52" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="180" y="230" text-anchor="middle" font-size="12" font-weight="600">Name claims</text>
+        <text x="180" y="248" text-anchor="middle" font-size="11">block mkdir, rename</text>
+        <rect x="244" y="208" width="106" height="52" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="297" y="230" text-anchor="middle" font-size="12" font-weight="600">Lifecycle lock</text>
+        <text x="297" y="248" text-anchor="middle" font-size="11">one per node</text>
+      </svg>
+      <figcaption>Data lives in three places with three sets of limits. The lower row exists to keep the evictor from harming the children maps.</figcaption>
+    </figure>
+    <figure>
+      <div class="fig-title">Proposal <span class="tag">one store, one worker</span></div>
+      <svg viewBox="0 0 360 270" width="360" role="img" aria-label="In the proposal listings and lookups both fill the children maps, and one background worker removes nodes from them by state.">
+        <defs><marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <rect x="20" y="12" width="140" height="30" rx="15" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="90" y="32" text-anchor="middle" font-size="12">listing (ls)</text>
+        <rect x="200" y="12" width="140" height="30" rx="15" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="270" y="32" text-anchor="middle" font-size="12">lookup (stat, open)</text>
+        <line x1="90" y1="42" x2="130" y2="98" stroke="currentColor" stroke-width="1.3" marker-end="url(#a5)"/>
+        <line x1="270" y1="42" x2="230" y2="98" stroke="currentColor" stroke-width="1.3" marker-end="url(#a5)"/>
+        <rect x="60" y="100" width="240" height="52" rx="4" fill="var(--new)" fill-opacity="0.16" stroke="var(--new)" stroke-width="1.5"/>
+        <text x="180" y="122" text-anchor="middle" font-size="12" font-weight="600">children maps</text>
+        <text x="180" y="140" text-anchor="middle" font-size="11">every node, each with a state</text>
+        <line x1="180" y1="206" x2="180" y2="155" stroke="currentColor" stroke-width="1.3" marker-end="url(#a5)"/>
+        <text x="190" y="186" font-size="11">removes by state</text>
+        <rect x="60" y="208" width="240" height="52" rx="4" fill="none" stroke="currentColor" stroke-width="1.2"/>
+        <text x="180" y="230" text-anchor="middle" font-size="12" font-weight="600">One background worker</text>
+        <text x="180" y="248" text-anchor="middle" font-size="11">oldest first, compares by pointer</text>
+      </svg>
+      <figcaption>Listing data stays in the same maps as on master. The worker never removes by name, so a recreated file cannot be hit by mistake.</figcaption>
+    </figure>
+  </div>
+
+  <figure>
+    <div class="fig-title">Lines of code added on top of master</div>
+    <div class="legend">
+      <span><i class="sw old"></i>Existing branch (measured, <code>git diff --stat</code>)</span>
+      <span><i class="sw new"></i>Proposal (measured, branch <code>HOPSFS-445-new</code>)</span>
+    </div>
+    <div class="bars" id="chart-code"></div>
+    <figcaption>Both sides include tests. Without tests and README the replacement adds 667 lines to the mount and 72 to the library. It is a little over half of the branch in the mount and a third in the library, and it removes 124 lines of the mount's existing code.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>7. How long listing data stays in memory</h2>
+  <p>Listing a directory of 100,000 files creates 100,000 nodes. Their attributes are only trusted for 5 seconds. After that, a lookup asks the namenode again anyway, so keeping the node longer saves nothing.</p>
+<!-- gen:listing-diagram -->
+  <figure>
+    <div class="fig-title">A listing followed by questions about its entries</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 290" width="760" role="img" aria-label="Timeline of a program that lists a directory and then asks about its files. The listing is one request to the namenode. The mount keeps the listed nodes for five seconds and answers questions about them from memory. A question after five seconds costs one more request to the namenode.">
+    <defs><marker id="l1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+    <text x="10" y="64" font-size="12" font-weight="600">Program</text>
+    <line x1="170" y1="60" x2="730" y2="60" stroke="var(--line)" stroke-width="1"/>
+    <text x="10" y="144" font-size="12" font-weight="600">Mount</text>
+    <line x1="170" y1="140" x2="730" y2="140" stroke="var(--line)" stroke-width="1"/>
+    <text x="10" y="224" font-size="12" font-weight="600">Namenode</text>
+    <line x1="170" y1="220" x2="730" y2="220" stroke="var(--line)" stroke-width="1"/>
+    <line x1="170" y1="66" x2="170" y2="212" stroke="currentColor" stroke-width="1.5" marker-end="url(#l1)"/>
+    <circle cx="170" cy="60" r="5" fill="currentColor"/>
+    <text x="170" y="42" font-size="12">lists the directory</text>
+    <circle cx="170" cy="220" r="5" fill="currentColor"/>
+    <text x="180" y="206" font-size="12">1 request: the listing</text>
+    <rect x="170" y="128" width="350" height="24" rx="3" fill="var(--new)" fill-opacity="0.2" stroke="var(--new)" stroke-width="1.5"/>
+    <text x="345" y="144" text-anchor="middle" font-size="12">listed nodes kept for 5 s</text>
+    <text x="520" y="172" text-anchor="end" font-size="12">unused ones are removed at 5 s</text>
+    <line x1="226.0" y1="66" x2="226.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="254.0" y1="66" x2="254.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="282.0" y1="66" x2="282.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="310.0" y1="66" x2="310.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="338.0" y1="66" x2="338.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="366.0" y1="66" x2="366.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="394.0" y1="66" x2="394.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <line x1="422.0" y1="66" x2="422.0" y2="124" stroke="currentColor" stroke-width="1.2" marker-end="url(#l1)"/>
+    <text x="359" y="42" text-anchor="middle" font-size="12">asks about each file</text>
+    <text x="338" y="244" text-anchor="middle" font-size="12">no requests: answered from memory</text>
+    <line x1="625" y1="66" x2="625" y2="212" stroke="currentColor" stroke-width="1.5" marker-end="url(#l1)"/>
+    <circle cx="625" cy="60" r="5" fill="currentColor"/>
+    <text x="625" y="42" text-anchor="middle" font-size="12">asks about one more</text>
+    <circle cx="625" cy="220" r="5" fill="currentColor"/>
+    <text x="625" y="244" text-anchor="middle" font-size="12">1 request</text>
+    <line x1="170" y1="262" x2="730" y2="262" stroke="var(--axis)" stroke-width="1"/>
+    <line x1="170" y1="262" x2="170" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="170" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">0 s</text>
+    <line x1="240" y1="262" x2="240" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="240" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">1 s</text>
+    <line x1="310" y1="262" x2="310" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="310" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">2 s</text>
+    <line x1="380" y1="262" x2="380" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="380" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">3 s</text>
+    <line x1="450" y1="262" x2="450" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="450" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">4 s</text>
+    <line x1="520" y1="262" x2="520" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="520" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">5 s</text>
+    <line x1="590" y1="262" x2="590" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="590" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">6 s</text>
+    <line x1="660" y1="262" x2="660" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="660" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">7 s</text>
+    <line x1="730" y1="262" x2="730" y2="267" stroke="var(--axis)" stroke-width="1"/>
+    <text x="730" y="282" text-anchor="middle" font-size="11" fill-opacity="0.75">8 s</text>
+    </svg>
+    </div>
+    <figcaption>Nodes made by a listing save one namenode request for every entry the program asks about within <code>-cacheAttrsTimeSecs</code> (5 s). An entry that is asked about becomes a normal node the kernel holds. The others are removed, because the kernel never learned about them and would never send a FORGET.</figcaption>
+  </figure>
+<!-- /gen:listing-diagram -->
+  <figure>
+    <div class="fig-title">Lifetime of a listed entry that nobody looks up</div>
+    <div class="lifeline">
+      <span>Master</span>
+      <div class="life-track"><div class="life-fill" style="width:100%;background:var(--neutral)">never removed</div></div>
+      <span>Existing branch</span>
+      <div class="life-track"><div class="life-fill" style="width:70%;background:var(--old)">expires, but freed only by a later request</div></div>
+      <span>Proposal</span>
+      <div class="life-track"><div class="life-fill" style="width:10%;background:var(--new)">5 s</div></div>
+    </div>
+    <figcaption>Not to scale: the bars show bounded against unbounded. On the branch an idle mount can keep up to its listing budget (128 MB) because nothing sweeps expired listings (finding A4). In the proposal the worker removes them on a timer, and never keeps more than <code>-maxUnreferencedNodes</code> at once (400,000 by default).</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>8. What the large test measured on the existing branch</h2>
+  <p>These charts are all measurements of the existing branch. They show where it struggles, and they also set expectations for the proposal, because one of the limits comes from the Linux kernel and no design in the mount removes it.</p>
+
+  <figure>
+    <div class="fig-title">The file limit was not held during a parallel walk (finding A1)</div>
+    <div class="legend"><span><i class="sw neutral"></i>Configured limit</span><span><i class="sw old"></i>Files actually held (measured peak)</span></div>
+    <div class="bars" id="chart-cap"></div>
+    <figcaption>Four threads walking four directories of 100,000 files each. Whatever the limit was set to, the count climbed to almost all 400,000 files.</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">Why: evicting is slower than looking up while a directory is busy</div>
+    <div class="bars" id="chart-rate"></div>
+    <figcaption>To make the kernel drop a file, the mount must ask it, and that request waits behind the lookups in the same directory. While the walk runs, eviction manages about a fifth of the lookup rate. Once the walk stops it is 27 times faster and the backlog clears. The replacement asks the kernel in the same way, so the same limit applies to it while a directory is being walked. What differs is the outcome when eviction falls behind: the mount passes its refusal mark and answers <code>ENOMEM</code>, where the branch kept growing. Section 12 has the rates measured with the replacement.</figcaption>
+  </figure>
+
+  <figure>
+    <div class="fig-title">Peak sidecar memory against the 1 Gi limit</div>
+    <div class="legend"><span><i class="sw old"></i>Existing branch (measured)</span><span><i class="sw neutral"></i>Limit</span></div>
+    <div class="bars" id="chart-mem"></div>
+    <figcaption>No run was killed, but the default settings of the tested build left almost no room. Most of the memory in the full-tree walk belongs to the 502,926 directories, at about 0.9 KB each (finding A2).</figcaption>
+  </figure>
+</section>
+
+<section>
+  <h2>9. Why directories are never evicted</h2>
+  <p>It seems natural to drop a directory once everything inside it has been dropped. The mount can do that whenever the kernel has let go of the directory. After a walk it usually has not: the kernel remembers every directory it passed through and keeps it until the kernel itself is short of memory. So the mount would have to ask the kernel to forget the directory. The first version of this design did that, for the directory subtree unused for longest. It was built, tested and then removed, for the reason below.</p>
+  <p>Asking is safe when nobody uses the directory. The catch is that <strong>"nothing inside it is in use" does not mean "nobody is standing in it"</strong>. A program's current working directory is held by the kernel with no open file that the mount can see.</p>
+  <div class="two">
+    <figure>
+      <div class="fig-title">Safe <span class="tag">nobody is there</span></div>
+      <ol>
+        <li>A walk passed through <code>data/2023</code> an hour ago.</li>
+        <li>The mount asks the kernel to forget it.</li>
+        <li>The kernel forgets it and the mount frees the node.</li>
+      </ol>
+      <figcaption>Nothing notices. This is the common case.</figcaption>
+    </figure>
+    <figure>
+      <div class="fig-title">Unsafe <span class="tag">a job is standing in it</span></div>
+      <ol>
+        <li>A Python job starts with <code>Jobs/train</code> as its working directory.</li>
+        <li>It trains for 20 minutes and opens nothing there.</li>
+        <li>Memory runs short. The mount sees a directory unused for 2 minutes and asks the kernel to forget it.</li>
+      </ol>
+      <figcaption>The mount cannot tell this apart from the safe case. What happens next is in the figure below.</figcaption>
+    </figure>
+  </div>
+  <figure>
+    <div class="fig-title">The unsafe case over time</div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 240" width="760" role="img" aria-label="A job starts in a directory, the kernel holds it. Twenty minutes later the mount asks the kernel to forget the directory. The kernel cannot, but marks its name invalid. When the job asks for its current directory the kernel answers no such file and the job fails.">
+      <defs><marker id="a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker>
+      <marker id="a7w" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--old)"/></marker></defs>
+      <text x="16" y="64" font-size="13" font-weight="600">Job</text>
+      <text x="16" y="134" font-size="13" font-weight="600">Kernel</text>
+      <text x="16" y="204" font-size="13" font-weight="600">Mount</text>
+      <line x1="90" y1="60" x2="744" y2="60" stroke="var(--axis)" stroke-width="1"/>
+      <line x1="90" y1="130" x2="744" y2="130" stroke="var(--axis)" stroke-width="1"/>
+      <line x1="90" y1="200" x2="744" y2="200" stroke="var(--axis)" stroke-width="1"/>
+      <text x="100" y="46" font-size="12">starts in Jobs/train</text>
+      <line x1="130" y1="60" x2="130" y2="126" stroke="currentColor" stroke-width="1.5" marker-end="url(#a7)"/>
+      <text x="100" y="150" font-size="12">holds the directory</text>
+      <rect x="240" y="54" width="180" height="12" rx="6" fill="var(--neutral)"/>
+      <text x="330" y="46" text-anchor="middle" font-size="12">trains for 20 minutes</text>
+      <line x1="440" y1="200" x2="440" y2="134" stroke="currentColor" stroke-width="1.5" marker-end="url(#a7)"/>
+      <text x="440" y="220" text-anchor="middle" font-size="12">memory short, directory cold: asks to forget</text>
+      <text x="452" y="118" font-size="12">cannot forget it, but marks</text>
+      <text x="452" y="150" font-size="12">its name as invalid</text>
+      <line x1="690" y1="60" x2="690" y2="126" stroke="var(--old)" stroke-width="2" marker-end="url(#a7w)"/>
+      <text x="740" y="46" text-anchor="end" font-size="12" font-weight="600">asks "where am I?"</text>
+      <text x="740" y="168" text-anchor="end" font-size="12" font-weight="600">"no such file or directory"</text>
+    </svg>
+    </div>
+    <figcaption>In Python the last step is <code>os.getcwd()</code>, which many libraries call for any relative path, for example <code>os.path.abspath("model.pkl")</code>. The job fails with <code>FileNotFoundError</code> before saving its result. The directory was never deleted. Only the kernel's record of its name was. The mount gained nothing either, because the kernel could not release the node.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>Measured on the cluster</strong> (2026-11-30, kernel 6.8.0-94): a process stood in a directory whose 100,000 files had been looked up, and the mount evicted that directory under memory pressure. "Where am I?" (<code>getcwd()</code>) failed with "no such file or directory". Relative <code>stat</code>, <code>open</code>, listing, create and unlink kept working. A <code>stat</code> of the directory's full path made "where am I?" work again.</li>
+    <li><strong>Why it is nasty:</strong> the failure shows up minutes later in a call that looks unrelated, and a long-running job cannot re-enter its directory the way a person at a shell could.</li>
+    <li><strong>A rarer case:</strong> anything mounted on a path below that directory is detached when the kernel invalidates it.</li>
+    <li><strong>The decision:</strong> this failure is not acceptable. The mount never asks the kernel to forget a directory.</li>
+    <li><strong>No cheaper way was found.</strong> The kernel has no request that drops what is below a directory and keeps the directory's name. Telling the kernel not to keep new entries at all (entry validity 0) was tried: it drops the name and keeps the inode, so 20,000 looked-up files were all still held afterwards, and every repeated access went back to the mount.</li>
+    <li><strong>What it costs:</strong> directories are bounded only by the mount's memory, at about 700 bytes each. When the kernel holds more of them than fit, new work is refused with <code>ENOMEM</code> (section 5) until the kernel lets some go.</li>
+  </ul>
+  <p class="note">The figures above show what a job would have seen with the first version. With the current code this cannot happen.</p>
+</section>
+
+<section>
+  <h2>10. Finding by finding</h2>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Finding</th><th>Existing branch</th><th>Proposal</th></tr></thead>
+      <tbody>
+        <tr><td><strong>A1</strong> File limit under parallel walks</td><td><span class="open">Open.</span> Proposed fix adds workers per directory and back-pressure.</td><td><span class="open">Same kernel limit.</span> Measured: in walks of 531,072 files eviction kept up at 300 and 400 MiB limits; at 200 MiB the walk got <code>ENOMEM</code> on a third of its files. The mount refuses and recovers where it used to be killed.</td></tr>
+        <tr><td><strong>A2</strong> Directories never evicted</td><td><span class="open">Open, deferred.</span></td><td><span class="open">By decision.</span> Directories are never evicted (section 9). They cost about 700 bytes each, and beyond the memory marks new work gets <code>ENOMEM</code>.</td></tr>
+        <tr><td><strong>A3</strong> Little headroom at 1 Gi</td><td>Defaults changed, not rerun.</td><td>Eviction follows memory use directly instead of a file count. Measured peaks are in section 12.</td></tr>
+        <tr><td><strong>A4</strong> Expired listings freed only by later activity</td><td><span class="open">Open.</span></td><td><span class="ok">Gone.</span> The worker removes them after 5 s.</td></tr>
+        <tr><td>Recreated file hit by a late FORGET</td><td>Handled by a lock per node.</td><td><span class="ok">Handled</span> by removing by pointer.</td></tr>
+        <tr><td>Lookup racing with FORGET</td><td>Handled by retire-and-check in the library.</td><td><span class="ok">Handled</span> by Register and Unregister under the library's lock.</td></tr>
+        <tr><td>File replaced by a directory during an eviction</td><td>Handled by name claims. <code>mkdir</code> and <code>rename</code> can return a stale-handle error.</td><td><span class="ok">No guard needed.</span> The mount only ever asks the kernel to drop files, and checks first that the name still belongs to the same node.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>The replacement closes A4 with fewer parts than the branch. For A1 and A2 it does not remove the limit: it turns running out of memory from a killed sidecar into an <code>ENOMEM</code> error that the mount recovers from, and it never causes the failure described in section 9.</figcaption>
+  </figure>
+  <p class="note">Status on 2026-12-01: implemented and pushed (<code>8e65f20</code>), the 16 unit tests of the tracker pass with the race detector, and the cluster runs in section 12 are done. Section 14 lists what has not been run yet.</p>
+</section>
+
+<section>
+  <h2>11. <code>node_tracker.go</code>, step by step</h2>
+  <p>This section explains the central file of the change for a reader who has not seen the code. In one sentence: <code>node_tracker.go</code> is the mount's bookkeeper for memory. It knows every file and directory object the mount holds, knows which of them the kernel is still using, deletes the ones nobody needs, and reacts when memory runs low.</p>
+
+  <h3>11.1 Why a bookkeeper is needed</h3>
+  <p>Three parties are involved when a program touches a file:</p>
+  <ul>
+    <li><strong>The program</strong> (<code>ls</code>, Python, a training job) asks the kernel for a file.</li>
+    <li><strong>The kernel</strong> asks the mount "what is <code>data.csv</code> in this directory?" and remembers the answer for a while.</li>
+    <li><strong>The mount</strong> creates a small object in memory for that file, a <strong>node</strong>, holding its name, size, owner and so on.</li>
+  </ul>
+  <p>The mount used to create a node for everything it ever saw and never delete one. A walk over a million files left a million nodes, about 700 bytes each, and the container was killed. Deleting a node is not trivial, because the kernel may still be holding on to it. Someone has to track who is using what. That is the tracker.</p>
+
+  <h3>11.2 Every node has a state</h3>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>State</th><th>In plain words</th><th>Who may delete it</th></tr></thead>
+      <tbody>
+        <tr><td><strong>new</strong></td><td>Just created for a request, on its way to the kernel.</td><td>Nobody. It becomes referenced in a moment.</td></tr>
+        <tr><td><strong>unreferenced</strong></td><td>The mount created it on its own, from a directory listing. The kernel does not know about it.</td><td>The tracker, after 5 seconds.</td></tr>
+        <tr><td><strong>referenced</strong></td><td>The kernel is holding it.</td><td>Nobody in the mount. It waits for the kernel to let go.</td></tr>
+        <tr><td><strong>dead</strong></td><td>The kernel let go, or it expired. It must never be handed out again.</td><td>The tracker removes it from its directory.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>A node's life: created, then new or unreferenced, then referenced, then dead, then removed from memory.</figcaption>
+  </figure>
+
+  <h3>11.3 Learning what the kernel holds</h3>
+  <p>Two functions are called by the FUSE library, the layer between the kernel and the mount, at exactly the right moments:</p>
+  <ul>
+    <li><strong><code>register</code>:</strong> "the kernel is about to receive this node." The tracker marks it referenced. If the node is already dead, the tracker says no, and the library looks the file up again to get a fresh node.</li>
+    <li><strong><code>unregister</code>:</strong> "the kernel no longer holds this node." The kernel calls this a FORGET. The tracker marks the node dead and puts it on a list for removal.</li>
+  </ul>
+  <p>Because of these two calls the tracker always knows precisely which nodes the kernel holds. Everything else rests on that.</p>
+
+  <h3>11.4 The lists it keeps</h3>
+  <ul>
+    <li><strong><code>unreferenced</code>:</strong> nodes from listings that the kernel has not asked about, oldest first. At most <code>-maxUnreferencedNodes</code>, 400,000 by default. A listing that would go beyond it creates no node for the remaining entries, and a later question about such an entry goes to the namenode.</li>
+    <li><strong><code>files</code>:</strong> files the kernel holds, oldest first. These are the candidates to give back under memory pressure.</li>
+    <li><strong><code>dirs</code>:</strong> only a count of the directories the kernel holds, for the log.</li>
+    <li><strong><code>dead</code>:</strong> nodes waiting to be detached from their parent directory.</li>
+  </ul>
+
+  <h3>11.5 The worker: a loop that runs twice per second</h3>
+  <ol>
+    <li><strong>Expire listing nodes.</strong> When a program lists a directory, the mount fetches all entries and creates a node for each, so that the questions that usually follow ("how big is this file?") can be answered without asking the namenode again. If nobody asks about an entry within 5 seconds, the worker marks its node dead. Without this step such nodes would stay for ever: the kernel sends a FORGET only for entries it looked up, and it never looked these up.</li>
+    <li><strong>Remove dead nodes.</strong> For each dead node the worker deletes the entry in its parent directory, but only if the entry still points to that exact node. If a file was deleted and created again under the same name, the new node is left alone. Removing by name, as master would have had to, could hit the wrong one. That danger is why master never removed anything.</li>
+    <li><strong>Watch memory.</strong> The next part.</li>
+  </ol>
+
+  <h3>11.6 Memory pressure: two marks</h3>
+  <p>The mount has a memory budget, the Go memory limit, set to 65% of the container's limit. On every pass the worker compares the memory really in use with that budget.</p>
+  <ul>
+    <li><strong>Above 65%, the eviction mark:</strong> the worker takes the oldest files the kernel holds, up to 2,000 per pass, and asks the kernel to drop each one. Open files are skipped. The kernel sends a FORGET for each, which leads back to 11.3, and the node is freed. A program does not notice: if it uses the file again, the mount looks it up again.</li>
+    <li><strong>Above 85%, the refusal mark:</strong> freeing is not keeping up, so the tracker sets a flag, <code>refusing</code>. While it is set, any request that would need a new node fails with "cannot allocate memory" (<code>ENOMEM</code>): looking up a file the mount does not know, listing a directory, creating a file or a directory. Everything the mount already knows keeps working. The flag is cleared when memory is back below 65%.</li>
+    <li><strong>Directories are never dropped,</strong> for the reason in section 9.</li>
+  </ul>
+
+  <h3>11.7 One subtlety: measuring memory</h3>
+  <p>Go only knows how much memory is truly in use right after it has cleaned up garbage, and it cleans up only when the program is allocating. A mount that refuses all new work allocates nothing, so the number would never change and the refusal would never end. Under pressure the worker therefore triggers the clean-up itself: every 5 seconds while evicting, every second while refusing.</p>
+
+  <h3>11.8 The status line</h3>
+  <p>Once a minute the tracker logs one line at info level:</p>
+<pre>Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185
+       evicting=false refusing=false refused=0 forgotten=3020 fileEvictions=0 outOfMemory=0</pre>
+  <ul>
+    <li><code>unreferenced</code>, <code>files</code>, <code>dirs</code>: how many nodes of each kind exist now.</li>
+    <li><code>heapLive</code>, <code>heapLimit</code>: memory in use against the budget, in bytes.</li>
+    <li><code>evicting</code>, <code>refusing</code>: whether the mount is above the first or the second mark.</li>
+    <li><code>refused</code>: dead nodes that were refused to the kernel and looked up again.</li>
+    <li><code>forgotten</code>: FORGETs received from the kernel.</li>
+    <li><code>fileEvictions</code>: files the mount asked the kernel to drop.</li>
+    <li><code>outOfMemory</code>: requests answered with <code>ENOMEM</code>.</li>
+  </ul>
+
+  <h3>11.9 A short story that ties it together</h3>
+  <ol>
+    <li>A program lists a directory with 3 files. Three <em>unreferenced</em> nodes appear.</li>
+    <li>It asks about two of them. <code>register</code> runs twice. Those two become <em>referenced</em> and join the <code>files</code> list.</li>
+    <li>Five seconds pass. The third node expires, becomes <em>dead</em>, and the worker removes it.</li>
+    <li>Much later, memory passes 65%. The worker asks the kernel to drop the two files. The kernel sends two FORGETs, <code>unregister</code> runs twice, both nodes become <em>dead</em>, and the worker removes them.</li>
+    <li>Memory is back under the mark and the worker goes quiet.</li>
+  </ol>
+</section>
+
+<section>
+  <h2>12. What was measured on the cluster</h2>
+  <p>All runs are from 2026-11-30 and 2026-12-01 on a three-node test cluster (kernel 6.8.0-94) restored from a metadata backup of a large installation: 502,922 directories and 1,085,729 files, plus four directories of 100,000 files and one of 131,072 created for the test. The sidecar had its normal 1 Gi memory limit unless a lower Go limit is stated.</p>
+
+  <h3>12.1 End-to-end run at the normal limit</h3>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Step, each on a fresh sidecar</th><th>Result</th><th>Sidecar peak</th><th>Existing branch, tuned build</th></tr></thead>
+      <tbody>
+        <tr><td>Write path: 2,000 files created with content, read back, appended, renamed, replaced by rename, deleted, recreated; <code>getcwd</code>, relative open, a missing name</td><td><span class="ok">0 failures</span>, 104 s</td><td class="num">50 MB</td><td>not comparable</td></tr>
+        <tr><td>Four-thread stat walk of 4 x 100,000 files, run twice</td><td><span class="ok">0 failures</span>, 155 s and 150 s</td><td class="num">693 MB</td><td>188 s and 199 s</td></tr>
+        <tr><td>Ten parallel listings of 100,000-entry directories</td><td><span class="ok">0 failures</span>, 27 s</td><td class="num">637 MB</td><td>not timed</td></tr>
+        <tr><td>131,072-entry directory: <code>ls -f</code> / stat walk / <code>du</code> / <code>ls -l</code></td><td><span class="ok">0 failures</span>, 5 / 203 / 199 / 712 s</td><td class="num">392 MB</td><td>7 / 186 / 247 / 770 s</td></tr>
+        <tr><td><code>du</code> over the full tree, about 1.59 million entries</td><td colspan="3">See 12.2.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>Run on commit <code>8a88aad</code>. No sidecar was restarted or killed. None of the first four steps reached the eviction mark, so the later change to the worker's timing (<code>8e65f20</code>) does not affect them. The sidecar's peak mostly reflects its limit: Go lets the heap grow towards the limit before it collects harder, so after the four-thread walk the container held 616 MB for 278 MB of live data.</figcaption>
+  </figure>
+
+  <h3>12.2 The full-tree walk</h3>
+  <p>This is the walk that kills the sidecar on master. It runs in a pod that mounts the whole file system, and it is the one workload here that reaches the memory marks at the normal limit: by its end the kernel holds every one of the 502,934 directories, which the mount does not evict, and they take about half of the memory budget.</p>
+<!-- gen:walk-text -->
+  <figure>
+    <div class="fig-title">Full-tree walks at the normal 1 Gi limit</div>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Code</th><th>Worker timing</th><th>Entries counted</th><th>Refusal</th><th><code>ENOMEM</code> errors</th><th>Sidecar</th></tr></thead>
+      <tbody>
+        <tr><td><code>316e5e9</code>, first design (evicts directories)</td><td>1 directory subtree per second</td><td class="num">1,588,664</td><td>none</td><td class="num">0</td><td>peak 724 MB, not restarted</td></tr>
+        <tr><td><code>8a88aad</code>, run 1 (charted below)</td><td>4,000 files once per second</td><td class="num">1,586,880</td><td>one, 2.2 s, after 59 min</td><td class="num">1,784</td><td>not restarted</td></tr>
+        <tr><td><code>8a88aad</code>, run 2</td><td>4,000 files once per second</td><td class="num">830,836</td><td>one, 1.6 s, after 39 min</td><td class="num">433</td><td>not restarted</td></tr>
+        <tr><td><code>8a88aad</code>, run 3</td><td>4,000 files once per second</td><td class="num">676,276</td><td>one, 2.2 s, after 29 min</td><td class="num">400</td><td>peak 676 MB, not restarted</td></tr>
+        <tr><td><code>8e65f20</code>, current code</td><td>2,000 files every half second</td><td colspan="4">Run in progress on 2026-12-01. This row and the chart will be replaced with its result.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>No sidecar was killed in any run, which is the purpose of the change. With <code>8a88aad</code> each walk met one short refusal. The damage depends on where the walker is at that moment: in runs 2 and 3 <code>du</code> was reading the top-level project directories, got <code>ENOMEM</code> for more than 300 of them and skipped them, so its count is less than half of the tree. <code>du</code> reports every such entry and exits with a failure status. Runs 1 and 2 also carried a fault in the test's own log filter that added memory pressure to the sidecar; run 3 did not and behaved the same, and only its peak memory is a valid figure.</figcaption>
+  </figure>
+  <p>What the three refusals have in common:</p>
+  <ul>
+    <li>Each came within seconds of eviction starting, on one reading of the live heap of 612 to 615 MB.</li>
+    <li>The status lines a minute before and after show 425 to 450 MB, so the reading was about 170 MB above its neighbours.</li>
+    <li>The reading was taken right after a collection the worker had forced, and the sidecar was not short of CPU.</li>
+  </ul>
+  <p>The likely cause, not yet verified: one pass asked the kernel to drop 4,000 files, the kernel answered with 4,000 FORGET requests almost at once, and the library serves each request with its own buffer of about 132 KB. About 1,300 of them in flight together are the 170 MB. The mount then mistakes the cost of its own eviction for running out of memory. Commit <code>8e65f20</code> halves the burst and spreads it: 2,000 files every half second.</p>
+<!-- /gen:walk-text -->
+  <figure>
+    <div class="fig-title">One full-tree walk, minute by minute</div>
+    <div id="chart-walk"></div>
+    <figcaption>One point per minute, from the mount's status line. Directories only accumulate. Files rise until the live heap reaches the eviction mark and are then given back in steps, which keeps the heap near that mark for the rest of the walk. Hover or tap for the values.</figcaption>
+  </figure>
+
+  <h3>12.3 Walks that cross the marks at reduced limits</h3>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Run</th><th>Commit</th><th>Go limit</th><th>Failed stats</th><th>Files evicted</th><th>Peak memory</th></tr></thead>
+      <tbody>
+        <tr><td>Five threads, 531,072 files, listings one at a time</td><td><code>dee12a2</code></td><td>300 MiB</td><td class="num">0</td><td class="num">244,000</td><td class="num">313 MB</td></tr>
+        <tr><td>Same</td><td><code>8012d3c</code></td><td>300 MiB</td><td class="num">0</td><td class="num">256,000</td><td class="num">315 MB</td></tr>
+        <tr><td>Five threads, 531,072 files</td><td><code>8012d3c</code></td><td>400 MiB</td><td class="num">0</td><td class="num">148,000</td><td class="num">411 MB</td></tr>
+        <tr><td>Four threads, 400,000 files</td><td><code>8012d3c</code></td><td>200 MiB</td><td class="num">129,102</td><td class="num">100,000</td><td class="num">300 MB</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>A lower Go limit makes a small workload reach the marks. No sidecar was restarted or killed. In the 200 MiB run the mount refused twice (28 s and 22 s) and resumed by itself: four 100,000-entry listings in flight passed the refusal mark before any file was held, and eviction ran at about 1,400 files per second against about 2,700 lookups per second. At 300 and 400 MiB eviction ran at about 2,400 per second and kept up. These runs used the earlier timing, 4,000 files once per second.</figcaption>
+  </figure>
+
+  <h3>12.4 Figures worth remembering</h3>
+  <ul>
+    <li><strong>Memory per node:</strong> about 700 bytes of live heap, files and directories alike (350 MB for 502,934 directories).</li>
+    <li><strong>Cost of a FORGET:</strong> constant. The node is found by its ID and unlinked from its list through its own pointers; nothing is searched.</li>
+    <li><strong>Eviction speed:</strong> 1,400 to 2,400 files per second in directories that are being walked, limited by the kernel's lock on the directory.</li>
+    <li><strong>Listed nodes:</strong> 92% were used in the full-tree walk of mostly small directories, none in the four-thread walk of 100,000-entry directories, where delivering the listing takes longer than the 5 seconds they live.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>13. Settings and known limits</h2>
+  <figure>
+    <div class="fig-title">Settings</div>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Setting</th><th>Default</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>-evictNodesMemoryPercent</code> <span class="tag">new</span></td><td class="num">65</td><td>Live heap above this share of the Go memory limit: closed files are evicted.</td></tr>
+        <tr><td><code>-refuseNodesMemoryPercent</code> <span class="tag">new</span></td><td class="num">85</td><td>Live heap above this share: new nodes are refused with <code>ENOMEM</code> until the heap is below the eviction mark. 100 turns refusal off. Must be above the eviction mark.</td></tr>
+        <tr><td><code>-maxUnreferencedNodes</code> <span class="tag">new</span></td><td class="num">400000</td><td>Most nodes kept for listed entries the kernel has not looked up. About 600 bytes each, so about 240 MB when full. Entries listed beyond it get no node.</td></tr>
+        <tr><td><code>-cacheAttrsTimeSecs</code></td><td class="num">5</td><td>Existing setting: how long attributes are trusted. Now also the lifetime of a listed node.</td></tr>
+        <tr><td><code>GOMEMLIMIT</code> (environment)</td><td>unset</td><td>Overrides the Go memory limit the mount would set itself.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>Fixed in the code: the Go memory limit is 65% of the container's memory limit; the worker runs every 500 ms and evicts at most 2,000 files per pass; under pressure it forces a collection every 5 seconds, every second while refusing; a directory's cache of missing names is emptied at 1,024 entries. Without a container limit and without <code>GOMEMLIMIT</code> there is no eviction and no refusal.</figcaption>
+  </figure>
+
+  <h3>Known limits</h3>
+  <ul>
+    <li><strong>Directories are bounded only by memory.</strong> The mount never asks the kernel to drop one (section 9). At about 700 bytes each, a 1 Gi sidecar reaches the eviction mark with roughly 650,000 directories held and nothing else. Beyond the marks, new work gets <code>ENOMEM</code> until the kernel lets directories go.</li>
+    <li><strong><code>ENOMEM</code> reaches programs.</strong> A refusal is short, but a program that is walking a tree at that moment skips what it could not read. <code>du</code> prints one error per entry and exits with a failure status; its total is then incomplete.</li>
+    <li><strong>Eviction can fall behind.</strong> Dropping a file waits for the kernel's lock on its directory, which a walker of that directory holds most of the time. A walk that brings files in faster than they can be dropped reaches the refusal mark.</li>
+    <li><strong>The memory reading lags and can spike.</strong> It is the live heap of the last collection. The requests the kernel sends in answer to an eviction take memory themselves for a moment (section 12.2).</li>
+    <li><strong>A missing name during a refusal</strong> is answered with <code>ENOMEM</code>, not "no such file", because the mount cannot tell without creating state.</li>
+    <li><strong>Not covered by the refusal:</strong> lookups in the virtual root, and writes that buffer data.</li>
+  </ul>
+
+  <h3>Left for later work</h3>
+  <ul>
+    <li><strong>Listings of very large directories.</strong> The 5 seconds of a listed node start when the mount fetches the listing, not when the program has received it, so for a 100,000-entry directory the nodes expire unused. The listing in flight and the listed nodes also count towards the same memory marks.</li>
+    <li><strong>Files used as a mount point.</strong> If something is mounted on top of a file of this mount, evicting the file is expected to detach it. Not tested.</li>
+    <li><strong>The library version.</strong> <code>go.mod</code> still pins the released <code>fuse</code> fork. The mount change builds only against the <code>fuse</code> commit of the same branch, so the library has to be released first.</li>
+  </ul>
+</section>
+
+<section>
+  <h2>14. For the reviewer</h2>
+  <h3>Commits</h3>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>Repository</th><th>Commit</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>fuse</code></td><td><code>f8c4371</code></td><td>The optional <code>NodeRegistrar</code> interface: <code>Register</code> before the kernel gets a node, <code>Unregister</code> when its last reference is gone, both under the node table's lock.</td></tr>
+        <tr><td><code>hopsfs-go-mount</code></td><td><code>316e5e9</code></td><td>The bookkeeping (node states, removal by pointer, listed nodes that expire) and the first policy, which evicted directory subtrees.</td></tr>
+        <tr><td></td><td><code>8012d3c</code></td><td>Replaces that policy: files only, two memory marks, <code>ENOMEM</code> above the second. Removes the per-directory use tracking.</td></tr>
+        <tr><td></td><td><code>dee12a2</code></td><td>Removes code that only tuned or measured listings.</td></tr>
+        <tr><td></td><td><code>8a88aad</code></td><td><code>-maxUnreferencedNodes</code> as a flag, default 400,000.</td></tr>
+        <tr><td></td><td><code>8e65f20</code></td><td>Worker every 500 ms, at most 2,000 files per pass.</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <figcaption>The five mount commits are the history of one change and are best reviewed as the combined difference against master: 11 files, +1,054 and -124 lines, of which 342 are tests and 45 README.</figcaption>
+  </figure>
+
+  <h3>Files, in a useful reading order</h3>
+  <figure>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>File</th><th>Lines</th><th>What to look at</th></tr></thead>
+      <tbody>
+        <tr><td><code>fuse/fs/serve.go</code></td><td class="num">+72 / -20</td><td><code>saveNode</code> calls <code>Register</code>, <code>saveLookup</code> repeats a lookup that was refused, <code>dropNode</code> calls <code>Unregister</code>. Check that both run under <code>c.meta</code>.</td></tr>
+        <tr><td><code>node_tracker.go</code> (new)</td><td class="num">415</td><td>All of sections 4, 5 and 11. Start with <code>register</code>, <code>unregister</code> and <code>pass</code>.</td></tr>
+        <tr><td><code>base_dir_node.go</code></td><td class="num">+131</td><td><code>addOrUpdateChild</code> (one function where there were two copies), <code>removeChildIfSame</code>, dead nodes read as absent, the bounded cache of missing names.</td></tr>
+        <tr><td><code>Dir.go</code></td><td class="num">+88</td><td>The four <code>refusesNewNodes</code> checks (<code>LookupInt</code>, <code>ReadDirAll</code>, <code>Mkdir</code>, <code>Create</code>), listed nodes in <code>ReadDirAll</code>, <code>discardChild</code> on the failure paths of <code>Create</code>.</td></tr>
+        <tr><td><code>memory_limit.go</code> (new)</td><td class="num">58</td><td>Go memory limit from the cgroup limit, v2 then v1.</td></tr>
+        <tr><td><code>config.go</code>, <code>cmd/main.go</code>, <code>FileSystem.go</code></td><td class="num">+39</td><td>Three flags and their validation; the worker is started in <code>Serve</code>.</td></tr>
+        <tr><td><code>File.go</code>, <code>VirtualRoot.go</code></td><td class="num">+60</td><td><code>Register</code> and <code>Unregister</code> on files; the virtual root uses the shared <code>addOrUpdateChild</code>. The empty <code>Forget</code> handlers are gone.</td></tr>
+        <tr><td><code>node_tracker_test.go</code> (new)</td><td class="num">342</td><td>16 tests with a mock clock, a settable heap reading and a record of what the kernel was asked to drop.</td></tr>
+        <tr><td><code>fuse/fs/serve_registrar_test.go</code> (new)</td><td class="num">122</td><td>Lookups and forgets of one name from many goroutines under the race detector.</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </figure>
+
+  <h3>What has and has not been tested</h3>
+  <ul>
+    <li><strong>Unit tests:</strong> the tracker tests and the library's race test pass with <code>-race</code>. In the mount's package the remaining failures are tests that need a running namenode, and a data race in the test harness (<code>withMount</code> against <code>StagingFileCache.updateDiskUsageFlag</code>) that predates this change.</li>
+    <li><strong>Cluster:</strong> section 12.</li>
+    <li><strong>Not run yet:</strong> the mount's own end-to-end suite against a real HopsFS, and the Hopsworks loadtests.</li>
+    <li><strong>Known gaps without a test:</strong> a <code>mkdir</code> or <code>create</code> that reuses a node the kernel forgets at that instant returns <code>ESTALE</code>; a new node whose reply never reaches the kernel is removed only when the backend reports the name gone.</li>
+  </ul>
+</section>
+
+<!-- gen:walk-data -->
+<script>
+const walk = {"t":[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0,31.0,32.0,33.0,34.0,35.0,36.0,37.0,38.0,39.0,40.0,41.0,42.0,43.0,44.0,45.0,46.0,47.0,48.0,49.0,50.0,51.0,52.0,53.0,54.0,55.0,56.0,57.0,58.0,59.0,60.0,61.0,62.0,63.0],"files":[8901,19386,31291,50041,57040,67249,79545,93699,102312,112688,130350,142997,157363,170006,178780,187936,221867,234307,246686,260856,290706,318188,334077,350179,365781,381500,397160,344667,324788,340548,210221,203304,210003,216696,223236,237007,254439,284746,303142,317550,291175,236204,237370,252210,150588,87823,95209,102514,109713,121817,132930,139514,146593,157830,182464,147497,89088,141209,111341,149944,146198,103945,103945],"dirs":[7888,18125,28476,38640,48317,58714,69191,79429,89631,99854,109361,119320,129261,139292,148400,157667,166749,176028,185904,195040,204533,212974,222377,231898,241130,250433,259696,267834,276282,285592,291431,297778,304477,311170,317711,326001,335268,343888,348927,357756,365947,373411,381700,390624,396813,403152,410537,417880,425242,433509,442416,451278,459162,467758,475327,479848,483443,489729,492337,496817,502377,502934,502934],"heap":[14,28,44,62,72,88,103,119,133,144,165,183,198,216,225,235,262,276,288,307,381,367,381,393,411,430,442,548,402,420,525,343,350,356,369,379,398,428,437,450,441,551,423,437,532,345,354,365,371,386,400,410,419,428,452,436,419,429,418,489,452,422,422],"refusals":[59.0]};
+</script>
+<!-- /gen:walk-data -->
+</main>
+<div id="tip" hidden></div>
+<script>
+// Each chart is a list of rows; bar width is value / max of that chart.
+const charts = {
+  "chart-code": { max: 2000, unit: "lines", rows: [
+    { group: "hopsfs-go-mount" },
+    { name: "Existing branch", value: 1919, cls: "old", tip: "Measured: +1,919 lines in 22 files, tests included" },
+    { name: "Proposal", value: 1054, cls: "new", tip: "Measured at 8e65f20: +1,054 lines in 11 files, of which 342 are tests and 45 README. 124 lines removed" },
+    { group: "fuse library" },
+    { name: "Existing branch", value: 573, cls: "old", tip: "Measured: +573 lines, tests included" },
+    { name: "Proposal", value: 194, cls: "new", tip: "Measured: +194 lines in 2 files, of which 122 are tests. 20 lines removed" }
+  ]},
+  "chart-cap": { max: 400000, unit: "files", rows: [
+    { group: "Run 1" },
+    { name: "Limit", value: 50000, cls: "neutral", tip: "-maxCachedFiles 50000" },
+    { name: "Held at peak", value: 394335, cls: "old", tip: "registeredFiles peak, four-thread stat walk" },
+    { group: "Run 2" },
+    { name: "Limit", value: 200000, cls: "neutral", tip: "-maxCachedFiles 200000 (the default)" },
+    { name: "Held at peak", value: 397205, cls: "old", tip: "registeredFiles peak, four-thread stat walk" }
+  ]},
+  "chart-rate": { max: 12400, unit: "per second", rows: [
+    { name: "Lookups, during walk", value: 2300, cls: "neutral", tip: "About 2,300 lookups/s from the sidecar's stats lines" },
+    { name: "Evictions, during walk", value: 450, cls: "old", tip: "About 450 evictions/s while walkers were in the same directories" },
+    { name: "Evictions, walk stopped", value: 12400, cls: "old", tip: "About 12,400 evictions/s once the walkers stopped" }
+  ]},
+  "chart-mem": { max: 1074, unit: "MB", rows: [
+    { name: "Container limit", value: 1074, cls: "neutral", tip: "1,024 MiB = 1,074 MB" },
+    { group: "4 x 100,000 files, operations test" },
+    { name: "Default settings", value: 1016, cls: "old", tip: "memory.peak, build 849cb04 defaults" },
+    { name: "Tuned settings", value: 682, cls: "old", tip: "GOMEMLIMIT=650MiB, 50,000 file limit, 128 MB listing cache" },
+    { group: "du over the full tree (1.6M entries)" },
+    { name: "Default settings", value: 881, cls: "old", tip: "Peak sidecar memory, build 849cb04 defaults" },
+    { name: "Tuned settings", value: 665, cls: "old", tip: "Peak sidecar memory, tuned build" }
+  ]}
+};
+const fmt = n => n.toLocaleString("en-US");
+// Three line panels over the same minutes with one shared crosshair.
+function walkChart() {
+  const root = document.getElementById("chart-walk");
+  if (!root || typeof walk === "undefined" || !walk.t.length) return;
+  const W = 760, H = 150, L = 64, R = 30, T = 12, B = 26;
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (n, a, txt) => { const e = document.createElementNS(ns, n); for (const k in a) e.setAttribute(k, a[k]); if (txt != null) e.textContent = txt; return e; };
+  const niceMax = v => { const s = v / 3, p = Math.pow(10, Math.floor(Math.log10(s))); for (const m of [1, 2, 2.5, 5, 10]) if (s <= m * p) return 3 * m * p; return 30 * p; };
+  const tmax = Math.ceil(walk.t[walk.t.length - 1] / 10) * 10;
+  const x = v => L + (W - L - R) * v / tmax;
+  const panels = [
+    { key: "heap", title: "Live heap, MB", max: 720, refs: [[454, "65%: files are evicted"], [593, "85%: new nodes are refused"]] },
+    { key: "files", title: "Files the kernel holds", refs: [] },
+    { key: "dirs", title: "Directories the kernel holds", refs: [] }
+  ];
+  const hairs = [];
+  const describe = i => "Minute " + Math.round(walk.t[i]) + ": live heap " + fmt(walk.heap[i]) + " MB, " + fmt(walk.files[i]) + " files, " + fmt(walk.dirs[i]) + " directories";
+  for (const p of panels) {
+    const vals = walk[p.key];
+    const max = p.max || niceMax(Math.max(...vals));
+    const y = v => T + (H - T - B) * (1 - v / max);
+    const head = document.createElement("div"); head.className = "bar-group"; head.textContent = p.title; root.appendChild(head);
+    const wrap = document.createElement("div"); wrap.className = "scroll"; root.appendChild(wrap);
+    const svg = el("svg", { viewBox: "0 0 " + W + " " + H, width: W, role: "img", "aria-label": p.title + " during the walk, from " + fmt(vals[0]) + " to " + fmt(vals[vals.length - 1]) + ", highest " + fmt(Math.max(...vals)) });
+    for (let i = 0; i <= 3; i++) {
+      const v = max * i / 3;
+      svg.appendChild(el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--line)", "stroke-width": 1 }));
+      svg.appendChild(el("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end", "font-size": 11, "fill-opacity": 0.75 }, fmt(Math.round(v))));
+    }
+    for (let m = 0; m <= tmax; m += 10) {
+      svg.appendChild(el("line", { x1: x(m), x2: x(m), y1: H - B, y2: H - B + 4, stroke: "var(--axis)", "stroke-width": 1 }));
+      svg.appendChild(el("text", { x: x(m), y: H - 8, "text-anchor": "middle", "font-size": 11, "fill-opacity": 0.75 }, m + " min"));
+    }
+    for (const [v, label] of p.refs) {
+      svg.appendChild(el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--neutral)", "stroke-width": 1.5, "stroke-dasharray": "5 4" }));
+      svg.appendChild(el("text", { x: L + 6, y: y(v) - 5, "font-size": 11 }, label));
+    }
+    for (const r of walk.refusals) {
+      svg.appendChild(el("line", { x1: x(r), x2: x(r), y1: T, y2: H - B, stroke: "var(--warn)", "stroke-width": 2 }));
+      if (p.key === "heap") svg.appendChild(el("text", { x: x(r) - 6, y: T + 10, "text-anchor": "end", "font-size": 11, "font-weight": 600 }, "refusal"));
+    }
+    svg.appendChild(el("path", { d: vals.map((v, i) => (i ? "L" : "M") + x(walk.t[i]).toFixed(1) + "," + y(v).toFixed(1)).join(" "), fill: "none", stroke: "var(--new)", "stroke-width": 2, "stroke-linejoin": "round" }));
+    const hair = el("line", { y1: T, y2: H - B, stroke: "currentColor", "stroke-width": 1, visibility: "hidden" });
+    const dot = el("circle", { r: 4, fill: "var(--new)", stroke: "var(--surface)", "stroke-width": 2, visibility: "hidden" });
+    svg.appendChild(hair); svg.appendChild(dot); hairs.push({ hair, dot, y, vals });
+    const hit = el("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent", tabindex: 0, "aria-label": p.title + ", use the pointer to read values" });
+    const move = e => {
+      const box = svg.getBoundingClientRect();
+      const t = ((e.clientX - box.left) * W / box.width - L) / (W - L - R) * tmax;
+      let best = 0;
+      for (let i = 1; i < walk.t.length; i++) if (Math.abs(walk.t[i] - t) < Math.abs(walk.t[best] - t)) best = i;
+      for (const h of hairs) {
+        h.hair.setAttribute("x1", x(walk.t[best])); h.hair.setAttribute("x2", x(walk.t[best])); h.hair.setAttribute("visibility", "visible");
+        h.dot.setAttribute("cx", x(walk.t[best])); h.dot.setAttribute("cy", h.y(h.vals[best])); h.dot.setAttribute("visibility", "visible");
+      }
+      showTip(e, describe(best));
+    };
+    const leave = () => { tip.hidden = true; for (const h of hairs) { h.hair.setAttribute("visibility", "hidden"); h.dot.setAttribute("visibility", "hidden"); } };
+    hit.addEventListener("mousemove", move); hit.addEventListener("click", move); hit.addEventListener("mouseleave", leave);
+    svg.appendChild(hit); wrap.appendChild(svg);
+  }
+}
+const tip = document.getElementById("tip");
+function showTip(e, text) {
+  tip.textContent = text; tip.hidden = false;
+  const x = Math.min(e.clientX + 12, window.innerWidth - tip.offsetWidth - 8);
+  tip.style.left = Math.max(8, x) + "px"; tip.style.top = (e.clientY + 14) + "px";
+}
+for (const [id, c] of Object.entries(charts)) {
+  const root = document.getElementById(id);
+  for (const r of c.rows) {
+    if (r.group) { const g = document.createElement("div"); g.className = "bar-group"; g.textContent = r.group; root.appendChild(g); continue; }
+    const row = document.createElement("div"); row.className = "bar-row";
+    const name = document.createElement("span"); name.className = "name"; name.textContent = r.name;
+    const track = document.createElement("div"); track.className = "track";
+    const bar = document.createElement("div"); bar.className = "bar " + r.cls; bar.tabIndex = 0;
+    bar.style.width = "calc((100% - 150px) * " + (r.value / c.max).toFixed(4) + ")";
+    const val = document.createElement("span"); val.className = "val"; val.textContent = (r.label || fmt(r.value)) + " " + c.unit;
+    const text = r.name + ": " + (r.label || fmt(r.value)) + " " + c.unit + ". " + r.tip;
+    bar.setAttribute("aria-label", text);
+    bar.addEventListener("mousemove", e => showTip(e, text));
+    bar.addEventListener("mouseleave", () => { tip.hidden = true; });
+    bar.addEventListener("focus", () => { const b = bar.getBoundingClientRect(); showTip({ clientX: b.left, clientY: b.bottom }, text); });
+    bar.addEventListener("blur", () => { tip.hidden = true; });
+    track.append(bar, val); row.append(name, track); root.appendChild(row);
+  }
+}
+walkChart();
+</script>
+</body>
+</html>
