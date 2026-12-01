@@ -211,10 +211,10 @@ func TestLiveHeapIsMeasuredAgainWhileUnderPressure(t *testing.T) {
 	f.heapLive = 90
 	f.pass()
 	f.collections = 0
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2*collectEveryPassesRefusing; i++ {
 		f.pass()
 	}
-	assert.Equal(t, 3, f.collections, "every pass while new nodes are refused")
+	assert.Equal(t, 2, f.collections, "more often while new nodes are refused")
 }
 
 func TestNoEvictionAndNoRefusalWithoutAMemoryLimit(t *testing.T) {

@@ -140,7 +140,7 @@ Without a container limit and without `GOMEMLIMIT` nothing below applies.
 
 While the live heap is above `-evictNodesMemoryPercent` (65) of the soft
 limit, the mount asks the kernel to give up files that are not open, the
-oldest first, up to 4000 per second. A program that uses such a file again
+oldest first, up to 2000 every half second. A program that uses such a file again
 costs one more request to the namenode.
 
 Directories are never given up this way: the kernel would also drop the

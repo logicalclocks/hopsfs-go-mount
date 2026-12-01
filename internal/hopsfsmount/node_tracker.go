@@ -34,15 +34,24 @@ const (
 )
 
 const (
+	// How often the worker runs a pass. A pass that takes longer delays the
+	// next one; passes do not overlap.
+	passInterval = 500 * time.Millisecond
+
 	// Files the kernel is asked to drop per pass under memory pressure. The
 	// kernel takes the directory's lock for each one, so a pass can take
-	// several seconds when the directory is being walked.
-	fileEvictionBatch = 4000
+	// several seconds when the directory is being walked. It answers each
+	// with a FORGET request, and a burst of those takes memory itself.
+	fileEvictionBatch = 2000
 
 	// The live heap is only measured by a collection, and nothing triggers one
 	// while the mount is idle or refusing work. Under pressure the worker runs
-	// one every this many passes, and every pass while it refuses new nodes.
-	collectEveryPasses = 5
+	// one every 5 seconds, and every second while it refuses new nodes.
+	collectEveryPasses         = 10
+	collectEveryPassesRefusing = 2
+
+	// One statistics line per minute.
+	statsEveryPasses = 120
 )
 
 // trackedNode is the tracker's view of one node. It is embedded in FileINode
@@ -330,7 +339,11 @@ func (t *nodeTracker) measurePressure() {
 	if limit == 0 {
 		return
 	}
-	if t.refusing.Load() || (t.evicting.Load() && t.passes%collectEveryPasses == 0) {
+	every := collectEveryPasses
+	if t.refusing.Load() {
+		every = collectEveryPassesRefusing
+	}
+	if t.evicting.Load() && t.passes%every == 0 {
 		t.collect()
 	}
 	live := t.heapLive()
@@ -378,12 +391,12 @@ func (t *nodeTracker) evictOldestFiles() {
 func (t *nodeTracker) start(invalidate func(parent fs.Node, name string) error) {
 	t.invalidate = invalidate
 	go func() {
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(passInterval)
 		defer ticker.Stop()
 		for {
 			<-ticker.C
 			t.pass(t.clock.Now())
-			if t.passes%60 == 0 {
+			if t.passes%statsEveryPasses == 0 {
 				t.logStats()
 			}
 		}
