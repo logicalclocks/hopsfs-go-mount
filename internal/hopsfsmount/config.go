@@ -57,6 +57,7 @@ var NameNodeDialTimeout time.Duration = 30 * time.Second
 var NameNodeTCPUserTimeout time.Duration = 30 * time.Second
 var MaxReadaheadBytes int = 64 * 1024
 
+var MaxUnreferencedNodes int = 400000
 var EvictNodesMemoryPercent int = 65
 var RefuseNodesMemoryPercent int = 85
 
@@ -103,6 +104,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.DurationVar(&StagingCacheStatsReportingInterval, "stagingCacheStatsReportingInterval", 0, "Interval for cache hit ratio reporting (0 to disable, e.g., 1m for every minute)")
 	flag.IntVar(&MaxReadaheadBytes, "maxReadaheadBytes", 64*1024, "Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served")
 
+	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 400000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up")
 	flag.IntVar(&EvictNodesMemoryPercent, "evictNodesMemoryPercent", 65, "When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted")
 	flag.IntVar(&RefuseNodesMemoryPercent, "refuseNodesMemoryPercent", 85, "When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off")
 
@@ -139,6 +141,10 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 
 	if err := validateMaxReadaheadBytes(MaxReadaheadBytes); err != nil {
 		log.Fatalf("Invalid config. %v", err)
+	}
+
+	if MaxUnreferencedNodes < 0 {
+		log.Fatalf("Invalid config. maxUnreferencedNodes can not be negative")
 	}
 
 	if err := validateNodesMemoryPercents(EvictNodesMemoryPercent, RefuseNodesMemoryPercent); err != nil {

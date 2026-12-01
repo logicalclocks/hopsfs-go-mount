@@ -34,11 +34,6 @@ const (
 )
 
 const (
-	// Most nodes kept for directory entries that were listed but not looked up
-	// yet. Entries listed beyond this get no node and cost one backend call
-	// when they are looked up.
-	maxUnreferencedNodes = 100000
-
 	// Files the kernel is asked to drop per pass under memory pressure. The
 	// kernel takes the directory's lock for each one, so a pass can take
 	// several seconds when the directory is being walked.
@@ -179,7 +174,7 @@ type nodeTracker struct {
 func newNodeTracker(clock Clock) *nodeTracker {
 	return &nodeTracker{
 		clock:           clock,
-		maxUnreferenced: maxUnreferencedNodes,
+		maxUnreferenced: MaxUnreferencedNodes,
 		evictPercent:    uint64(EvictNodesMemoryPercent),
 		refusePercent:   uint64(RefuseNodesMemoryPercent),
 		heapLive:        heapLiveBytes,
