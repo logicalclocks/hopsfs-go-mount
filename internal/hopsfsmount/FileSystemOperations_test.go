@@ -1058,6 +1058,11 @@ func testNameNodeAddresses() []string {
 
 func withMount(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mntPath string, hdfsAccessor HdfsAccessor)) {
 	t.Helper()
+	withMountAndPrefixes(t, srcDir, delaySyncUntilClose, []string{"*"}, fn)
+}
+
+func withMountAndPrefixes(t testing.TB, srcDir string, delaySyncUntilClose bool, allowedPrefixes []string, fn func(mntPath string, hdfsAccessor HdfsAccessor)) {
+	t.Helper()
 
 	// Enable cache for this test
 	if StagingCache == nil {
@@ -1095,13 +1100,23 @@ func withMount(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mn
 	ftHdfsAccessor := NewFaultTolerantHdfsAccessor(hdfsAccessor, retryPolicy)
 
 	// Creating the virtual file system
-	fileSystem, err := NewFileSystem([]HdfsAccessor{ftHdfsAccessor}, srcDir, []string{"*"}, false, delaySyncUntilClose, retryPolicy, WallClock{})
+	fileSystem, err := NewFileSystem([]HdfsAccessor{ftHdfsAccessor}, srcDir, allowedPrefixes, false, delaySyncUntilClose, retryPolicy, WallClock{})
 	if err != nil {
 		t.Fatalf(fmt.Sprintf("Error/NewFileSystem: %v ", err), nil)
 	}
 
+	// The mount refuses a create outside the allowed prefixes, so polling is
+	// disabled from inside the first one.
+	pollDir := "."
+	if prefix := fileSystem.AllowedPrefixes[0]; prefix != "*" {
+		pollDir, err = filepath.Rel(srcDir, "/"+prefix)
+		if err != nil {
+			t.Fatalf("Error/pollDir: %v", err)
+		}
+	}
+
 	mountOptions := GetMountOptions(false)
-	mnt, err := mountForTest(t, fileSystem, mountOptions...)
+	mnt, err := mountForTest(t, fileSystem, pollDir, mountOptions...)
 	if err != nil {
 		t.Fatal(fmt.Sprintf("Unable to mount fs: Error %v", err), nil)
 
@@ -1196,14 +1211,13 @@ func rmDir(t testing.TB, dir string) error {
 // unix.EpollCtl reach the kernel without telling the Go runtime, and if the
 // goroutine answering their FUSE_POLL starts a GC, the GC waits forever for
 // the thread waiting on that answer (HOPSFS-471).
-func disablePolling(rootDir string) {
+func disablePolling(dir string) error {
 
 	r := rand.New(rand.NewSource(int64(time.Now().Local().Nanosecond())))
-	filePath := fmt.Sprintf("%s/__file_to_diable_polling__%d__", rootDir, r.Int())
+	filePath := fmt.Sprintf("%s/__file_to_diable_polling__%d__", dir, r.Int())
 	fd, err := unix.Open(filePath, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error opening file: %v", err), nil)
-		return
+		return fmt.Errorf("disable polling: open %s: %w", filePath, err)
 	}
 	defer os.Remove(filePath)
 	defer unix.Close(fd)
@@ -1213,15 +1227,14 @@ func disablePolling(rootDir string) {
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	n, err := unix.Poll(fds, 0)
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error polling file: %v", err), nil)
-		return
+		return fmt.Errorf("disable polling: poll %s: %w", filePath, err)
 	}
 
 	if n > 0 {
 		// File is ready for reading
 		logger.Debug("File is ready for polling.", nil)
 	}
-
+	return nil
 }
 
 // TestConcurrentWritesWithFlush tests multiple goroutines writing to the same file

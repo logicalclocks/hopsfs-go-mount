@@ -14,7 +14,7 @@ Options:
   -allowOther
         Allow other users to use the filesystem (default true)
   -allowedPrefixes string
-        Comma-separated list of allowed path prefixes on the remote file system, if specified the mount point will expose access to those prefixes only (default "*")
+        Comma-separated list of allowed path prefixes on the remote file system, if specified the mount point will expose access to those prefixes only. Every directory between -srcDir and a prefix must itself be allowed, or the prefix cannot be reached; allowing a directory exposes everything under it (default "*")
   -cacheAttrsTimeSecs int
         Cache INodes' Attrs. Set to 0 to disable caching INode attrs. (default 5)
   -clientCertificate string

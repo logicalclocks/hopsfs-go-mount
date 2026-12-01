@@ -180,7 +180,7 @@ func withVirtualMount(t testing.TB, srcDir string, virtualConfigs []VirtualDirec
 	}
 
 	mountOptions := GetMountOptions(false)
-	mnt, err := mountForTest(t, fileSystem, mountOptions...)
+	mnt, err := mountForTest(t, fileSystem, ".", mountOptions...)
 	if err != nil {
 		t.Fatalf("mountForTest: %v", err)
 	}

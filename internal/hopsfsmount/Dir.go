@@ -56,8 +56,13 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	if dir.Parent != nil && dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
-		_, err := parentStatInodeInHopsFS(dir.Parent, GetattrDir, dir.Attrs.Name, &dir.Attrs)
+	if dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
+		var err error
+		if dir.Parent == nil {
+			err = dir.refreshRootAttrs()
+		} else {
+			_, err = parentStatInodeInHopsFS(dir.Parent, GetattrDir, dir.Attrs.Name, &dir.Attrs)
+		}
 		if err != nil {
 			return err
 		}
@@ -149,6 +154,9 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 	defer dir.unlockMutex()
 
 	targetPath := dir.AbsolutePathForChild(req.Name)
+	if err := dir.FileSystem.checkPathChangeAllowed(Mkdir, targetPath); err != nil {
+		return nil, err
+	}
 
 	// check user and group information first.
 	userName, err := getUserName(req.Uid)
@@ -191,8 +199,11 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	req.Mode = ComputePermissions(req.Mode)
 	targetPath := dir.AbsolutePathForChild(req.Name)
+	if err := dir.FileSystem.checkPathChangeAllowed(Create, targetPath); err != nil {
+		return nil, nil, err
+	}
+	req.Mode = ComputePermissions(req.Mode)
 	logger.Info("Creating a new file", logger.Fields{Operation: Create, Path: targetPath, Mode: req.Mode, Flags: req.Flags})
 
 	// first determine the usename and grup name for the new file
@@ -266,6 +277,9 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	defer dir.unlockMutex()
 
 	targetPath := dir.AbsolutePathForChild(req.Name)
+	if err := dir.FileSystem.checkPathChangeAllowed(Remove, targetPath); err != nil {
+		return err
+	}
 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
@@ -394,6 +408,12 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 
 	oldPath := srcParent.AbsolutePathForChild(oldName)
 	newPath := dstDir.AbsolutePathForChild(newName)
+	if err := srcParent.FileSystem.checkPathChangeAllowed(operationName, oldPath); err != nil {
+		return err
+	}
+	if err := srcParent.FileSystem.checkPathChangeAllowed(operationName, newPath); err != nil {
+		return err
+	}
 	logger.Debug("Renaming", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 
 	// Inspect local caches only — do not stat the backend before the rename. The backend
@@ -441,6 +461,23 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	}
 
 	logger.Info("Renamed", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
+	return nil
+}
+
+// refreshRootAttrs gives the mount root the owner, group, mode and times of SrcDir,
+// keeping the root's inode number and empty name.
+func (dir *DirINode) refreshRootAttrs() error {
+	attrs, err := dir.FileSystem.getDFSConnector().Stat(dir.FileSystem.SrcDir)
+	if err != nil {
+		logger.Warn("Stat of the mounted directory failed", logger.Fields{Operation: GetattrDir, Path: dir.FileSystem.SrcDir, Error: err})
+		return err
+	}
+	attrs.Name = dir.Attrs.Name
+	attrs.Inode = dir.Attrs.Inode
+	if attrs.Expires.IsZero() {
+		attrs.Expires = dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)
+	}
+	dir.Attrs = attrs
 	return nil
 }
 
