@@ -115,7 +115,7 @@ pre .c { color: var(--muted); }
 
 <header>
   <section>
-    <span class="eyebrow">HOPSFS-445 &middot; HopsFS mount memory &middot; 2026-11-27, revised 2026-11-30</span>
+    <span class="eyebrow">HOPSFS-445 &middot; HopsFS mount memory &middot; 2026-11-27, revised 2026-12-01</span>
     <h1>Why the mount runs out of memory, and a simpler way to stop it</h1>
     <p class="lead">This page explains the fix for HOPSFS-445 on branch <code>HOPSFS-445-new</code> (commit <code>8e65f20</code> of <code>hopsfs-go-mount</code>, <code>f8c4371</code> of the <code>fuse</code> library) and compares it with what is released today (master) and with the earlier fix on the existing branch.</p>
     <ul>
@@ -204,10 +204,10 @@ pre .c { color: var(--muted); }
   <figure>
     <div class="fig-title">The life of a node</div>
     <div class="scroll">
-    <svg viewBox="0 0 760 228" width="760" role="img" aria-label="A node starts unreferenced when a listing creates it, becomes referenced when the kernel looks it up, and becomes dead on FORGET or when it is older than 5 seconds or over the cap. Dead nodes are removed from the map.">
+    <svg viewBox="0 0 760 228" width="760" role="img" aria-label="A node starts unreferenced when a listing creates it, becomes referenced when the kernel looks it up, and becomes dead on FORGET, or when nothing looked it up within 5 seconds. Dead nodes are removed from the map.">
       <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
       <path d="M150,100 C150,18 620,18 620,98" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#a3)"/>
-      <text x="385" y="68" text-anchor="middle" font-size="12">older than 5 s, or the list is over its cap</text>
+      <text x="385" y="68" text-anchor="middle" font-size="12">not looked up within 5 s</text>
       <rect x="20" y="100" width="170" height="70" rx="6" fill="var(--neutral)" fill-opacity="0.18" stroke="currentColor" stroke-width="1.5"/>
       <text x="105" y="130" text-anchor="middle" font-size="14" font-weight="600">Unreferenced</text>
       <text x="105" y="150" text-anchor="middle" font-size="12">kernel does not know it</text>
@@ -793,7 +793,7 @@ type NodeRegistrar interface {
     </div>
     <figcaption>The replacement closes A4 with fewer parts than the branch. For A1 and A2 it does not remove the limit: it turns running out of memory from a killed sidecar into an <code>ENOMEM</code> error that the mount recovers from, and it never causes the failure described in section 9.</figcaption>
   </figure>
-  <p class="note">Status on 2026-12-01: implemented and pushed (<code>8e65f20</code>), the 16 unit tests of the tracker pass with the race detector, and the cluster runs in section 12 are done. Section 14 lists what has not been run yet.</p>
+  <p class="note">Status on 2026-12-01: implemented and pushed (<code>8e65f20</code>), the 16 unit tests of the tracker pass with the race detector, and the cluster runs in section 12 are done. One problem is open: short refusals during a full-tree walk at the normal limit (section 12.2). Section 14 lists what has not been run yet.</p>
 </section>
 
 <section>
@@ -911,30 +911,30 @@ type NodeRegistrar interface {
     <div class="fig-title">Full-tree walks at the normal 1 Gi limit</div>
     <div class="scroll">
     <table>
-      <thead><tr><th>Code</th><th>Worker timing</th><th>Entries counted</th><th>Refusal</th><th><code>ENOMEM</code> errors</th><th>Sidecar</th></tr></thead>
+      <thead><tr><th>Code</th><th>Worker timing</th><th>Entries counted</th><th>Refusals</th><th><code>ENOMEM</code> errors</th><th>Sidecar</th></tr></thead>
       <tbody>
         <tr><td><code>316e5e9</code>, first design (evicts directories)</td><td>1 directory subtree per second</td><td class="num">1,588,664</td><td>none</td><td class="num">0</td><td>peak 724 MB, not restarted</td></tr>
-        <tr><td><code>8a88aad</code>, run 1 (charted below)</td><td>4,000 files once per second</td><td class="num">1,586,880</td><td>one, 2.2 s, after 59 min</td><td class="num">1,784</td><td>not restarted</td></tr>
+        <tr><td><code>8a88aad</code>, run 1</td><td>4,000 files once per second</td><td class="num">1,586,880</td><td>one, 2.2 s, after 59 min</td><td class="num">1,784</td><td>not restarted</td></tr>
         <tr><td><code>8a88aad</code>, run 2</td><td>4,000 files once per second</td><td class="num">830,836</td><td>one, 1.6 s, after 39 min</td><td class="num">433</td><td>not restarted</td></tr>
         <tr><td><code>8a88aad</code>, run 3</td><td>4,000 files once per second</td><td class="num">676,276</td><td>one, 2.2 s, after 29 min</td><td class="num">400</td><td>peak 676 MB, not restarted</td></tr>
-        <tr><td><code>8e65f20</code>, current code</td><td>2,000 files every half second</td><td colspan="4">Run in progress on 2026-12-01. This row and the chart will be replaced with its result.</td></tr>
+        <tr><td><code>8e65f20</code>, current code (charted below)</td><td>2,000 files every half second</td><td class="num">1,181,341</td><td>two, 1.9 s and 2.6 s, after 46 and 52 min</td><td class="num">1,971</td><td>peak 689 MB, not restarted</td></tr>
       </tbody>
     </table>
     </div>
-    <figcaption>No sidecar was killed in any run, which is the purpose of the change. With <code>8a88aad</code> each walk met one short refusal. The damage depends on where the walker is at that moment: in runs 2 and 3 <code>du</code> was reading the top-level project directories, got <code>ENOMEM</code> for more than 300 of them and skipped them, so its count is less than half of the tree. <code>du</code> reports every such entry and exits with a failure status. Runs 1 and 2 also carried a fault in the test's own log filter that added memory pressure to the sidecar; run 3 did not and behaved the same, and only its peak memory is a valid figure.</figcaption>
+    <figcaption>No sidecar was killed in any run, which is the purpose of the change. The complete tree has about 1.59 million entries. Every walk on the file-only design met at least one short refusal, and the damage depends on where the walker is at that moment: when <code>du</code> is reading the top-level project directories it gets <code>ENOMEM</code> for many of them and skips them. <code>du</code> reports every such entry and exits with a failure status. Runs 1 and 2 of <code>8a88aad</code> also carried a fault in the test's own log filter that added memory pressure to the sidecar; run 3 and the run on <code>8e65f20</code> did not, and only their peak memory figures are valid.</figcaption>
   </figure>
-  <p>What the three refusals have in common:</p>
+  <p><strong>This is an open problem.</strong> The refusals are short, and in every case the status lines a minute before and after show a live heap of 425 to 450 MB, well below the refusal mark at 593 MB. Each refusal was triggered by a single reading far above its neighbours:</p>
   <ul>
-    <li>Each came within seconds of eviction starting, on one reading of the live heap of 612 to 615 MB.</li>
-    <li>The status lines a minute before and after show 425 to 450 MB, so the reading was about 170 MB above its neighbours.</li>
-    <li>The reading was taken right after a collection the worker had forced, and the sidecar was not short of CPU.</li>
+    <li><strong><code>8a88aad</code> (4,000 files once per second):</strong> the refusal came within seconds of eviction starting, on a reading of 612 to 615 MB.</li>
+    <li><strong><code>8e65f20</code> (2,000 files every half second):</strong> eviction ran for 17 minutes and gave back 466,000 files before the first refusal, on readings of 598 and 599 MB. The first one fell while <code>du</code> was in a directory of 30,486 entries.</li>
+    <li>In all runs the reading was taken right after a collection the worker had forced, and the sidecar was not short of CPU.</li>
   </ul>
-  <p>The likely cause, not yet verified: one pass asked the kernel to drop 4,000 files, the kernel answered with 4,000 FORGET requests almost at once, and the library serves each request with its own buffer of about 132 KB. About 1,300 of them in flight together are the 170 MB. The mount then mistakes the cost of its own eviction for running out of memory. Commit <code>8e65f20</code> halves the burst and spreads it: 2,000 files every half second.</p>
+  <p>So the change of timing helped, and did not remove the problem. The likely cause, not yet verified: the kernel answers each batch of evictions with a burst of FORGET requests, the library serves every request with its own buffer of about 132 KB, and a thousand of those in flight are counted as live memory at that instant. The mount then mistakes the cost of its own eviction for running out of memory. A candidate remedy, not implemented: refuse only when the reading stays above the mark for several consecutive passes.</p>
 <!-- /gen:walk-text -->
   <figure>
     <div class="fig-title">One full-tree walk, minute by minute</div>
     <div id="chart-walk"></div>
-    <figcaption>One point per minute, from the mount's status line. Directories only accumulate. Files rise until the live heap reaches the eviction mark and are then given back in steps, which keeps the heap near that mark for the rest of the walk. Hover or tap for the values.</figcaption>
+    <figcaption>The run on <code>8e65f20</code>. One point per minute, from the mount's status line, so the two readings that triggered the refusals (vertical lines) do not show as peaks. Directories only accumulate. Files rise until the live heap reaches the eviction mark and are then given back, which keeps the heap just under that mark for the rest of the walk. The walk ends early because <code>du</code> skipped what it could not read. Hover or tap for the values.</figcaption>
   </figure>
 
   <h3>12.3 Walks that cross the marks at reduced limits</h3>
@@ -986,7 +986,7 @@ type NodeRegistrar interface {
     <li><strong>Directories are bounded only by memory.</strong> The mount never asks the kernel to drop one (section 9). At about 700 bytes each, a 1 Gi sidecar reaches the eviction mark with roughly 650,000 directories held and nothing else. Beyond the marks, new work gets <code>ENOMEM</code> until the kernel lets directories go.</li>
     <li><strong><code>ENOMEM</code> reaches programs.</strong> A refusal is short, but a program that is walking a tree at that moment skips what it could not read. <code>du</code> prints one error per entry and exits with a failure status; its total is then incomplete.</li>
     <li><strong>Eviction can fall behind.</strong> Dropping a file waits for the kernel's lock on its directory, which a walker of that directory holds most of the time. A walk that brings files in faster than they can be dropped reaches the refusal mark.</li>
-    <li><strong>The memory reading lags and can spike.</strong> It is the live heap of the last collection. The requests the kernel sends in answer to an eviction take memory themselves for a moment (section 12.2).</li>
+    <li><strong>The memory reading can spike, and a spike is enough to refuse.</strong> A full-tree walk at the normal limit met one or two refusals of about 2 seconds in every run, each triggered by one reading 150 to 170 MB above the readings around it (section 12.2). This is open: the cause is not confirmed, and the mount does not yet require a high reading to persist before it refuses.</li>
     <li><strong>A missing name during a refusal</strong> is answered with <code>ENOMEM</code>, not "no such file", because the mount cannot tell without creating state.</li>
     <li><strong>Not covered by the refusal:</strong> lookups in the virtual root, and writes that buffer data.</li>
   </ul>
@@ -1042,7 +1042,7 @@ type NodeRegistrar interface {
   <h3>What has and has not been tested</h3>
   <ul>
     <li><strong>Unit tests:</strong> the tracker tests and the library's race test pass with <code>-race</code>. In the mount's package the remaining failures are tests that need a running namenode, and a data race in the test harness (<code>withMount</code> against <code>StagingFileCache.updateDiskUsageFlag</code>) that predates this change.</li>
-    <li><strong>Cluster:</strong> section 12.</li>
+    <li><strong>Cluster:</strong> section 12. The full-tree walk does not complete cleanly yet: it meets short refusals (12.2).</li>
     <li><strong>Not run yet:</strong> the mount's own end-to-end suite against a real HopsFS, and the Hopsworks loadtests.</li>
     <li><strong>Known gaps without a test:</strong> a <code>mkdir</code> or <code>create</code> that reuses a node the kernel forgets at that instant returns <code>ESTALE</code>; a new node whose reply never reaches the kernel is removed only when the backend reports the name gone.</li>
   </ul>
@@ -1050,7 +1050,7 @@ type NodeRegistrar interface {
 
 <!-- gen:walk-data -->
 <script>
-const walk = {"t":[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0,31.0,32.0,33.0,34.0,35.0,36.0,37.0,38.0,39.0,40.0,41.0,42.0,43.0,44.0,45.0,46.0,47.0,48.0,49.0,50.0,51.0,52.0,53.0,54.0,55.0,56.0,57.0,58.0,59.0,60.0,61.0,62.0,63.0],"files":[8901,19386,31291,50041,57040,67249,79545,93699,102312,112688,130350,142997,157363,170006,178780,187936,221867,234307,246686,260856,290706,318188,334077,350179,365781,381500,397160,344667,324788,340548,210221,203304,210003,216696,223236,237007,254439,284746,303142,317550,291175,236204,237370,252210,150588,87823,95209,102514,109713,121817,132930,139514,146593,157830,182464,147497,89088,141209,111341,149944,146198,103945,103945],"dirs":[7888,18125,28476,38640,48317,58714,69191,79429,89631,99854,109361,119320,129261,139292,148400,157667,166749,176028,185904,195040,204533,212974,222377,231898,241130,250433,259696,267834,276282,285592,291431,297778,304477,311170,317711,326001,335268,343888,348927,357756,365947,373411,381700,390624,396813,403152,410537,417880,425242,433509,442416,451278,459162,467758,475327,479848,483443,489729,492337,496817,502377,502934,502934],"heap":[14,28,44,62,72,88,103,119,133,144,165,183,198,216,225,235,262,276,288,307,381,367,381,393,411,430,442,548,402,420,525,343,350,356,369,379,398,428,437,450,441,551,423,437,532,345,354,365,371,386,400,410,419,428,452,436,419,429,418,489,452,422,422],"refusals":[59.0]};
+const walk = {"t":[1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0,18.0,19.0,20.0,21.0,22.0,23.0,24.0,25.0,26.0,27.0,28.0,29.0,30.0,31.0,32.0,33.0,34.0,35.0,36.0,37.0,38.0,39.0,40.0,41.0,42.0,43.0,44.0,45.0,46.1,47.1,48.1,49.1,50.1,51.1,52.1,53.1],"files":[8800,18852,29997,48946,53745,64293,76915,89746,98436,109187,122167,139966,150481,165711,175420,183581,218274,234297,241865,255157,267604,315359,326966,342622,357607,372858,388062,403158,359840,374438,388947,308830,315245,321591,328103,334747,348830,335173,278232,254620,266130,281075,295855,236425,251020,223721,231188,238819,221959,230355,221717,183778,183778],"dirs":[7686,17641,27588,37133,46333,56497,66301,76226,86196,96199,105826,115248,125103,135033,144787,153405,162176,172219,181758,191911,201014,208773,218170,227430,236289,245318,254312,263369,270995,279614,288202,293314,299718,306065,312577,319221,327597,335987,343826,346579,355699,364685,373573,381132,389908,397050,404517,412148,419397,427343,435893,441562,441562],"heap":[14,27,42,61,69,86,98,113,126,140,159,178,193,210,231,231,257,270,284,302,325,360,372,384,403,415,430,449,423,440,453,406,413,423,432,440,452,450,414,426,420,433,447,421,434,423,434,447,438,450,449,431,431],"refusals":[45.9,51.8]};
 </script>
 <!-- /gen:walk-data -->
 </main>
