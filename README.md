@@ -28,7 +28,7 @@ Options:
   -enablePageCache
         Enable Linux Page Cache
   -evictNodesMemoryPercent int
-        When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted (default 65)
+        When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted (default 60)
   -fallBackGroup string
         Local group name if the DFS group is not found on the local file system (default "root")
   -fallBackUser string
@@ -62,7 +62,7 @@ Options:
   -readOnly
         Enables mount with readonly
   -refuseNodesMemoryPercent int
-        When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off (default 85)
+        When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off (default 90)
   -retryMaxAttempts int
         Maxumum retry attempts for failed operations (default 10)
   -retryMaxDelay duration
@@ -138,7 +138,7 @@ At start the mount reads its container's memory limit and sets the Go soft
 memory limit to 65% of it. `GOMEMLIMIT` in the environment overrides this.
 Without a container limit and without `GOMEMLIMIT` nothing below applies.
 
-While the live heap is above `-evictNodesMemoryPercent` (65) of the soft
+While the live heap is above `-evictNodesMemoryPercent` (60) of the soft
 limit, the mount asks the kernel to give up files that are not open, the
 oldest first, up to 2000 every half second. A program that uses such a file again
 costs one more request to the namenode.
@@ -149,7 +149,7 @@ directory's name, and a process whose working directory it is would get
 on its own, so the number of directories the kernel holds at once is limited
 by the memory of the mount's container, at about 700 bytes each.
 
-If the live heap still passes `-refuseNodesMemoryPercent` (85), requests that
+If the live heap still passes `-refuseNodesMemoryPercent` (90), requests that
 need a new node fail with `ENOMEM`: a lookup of an entry the mount does not
 hold, a directory listing, create and mkdir. Open files and entries the mount
 already holds keep working. The mount accepts new entries again once the live

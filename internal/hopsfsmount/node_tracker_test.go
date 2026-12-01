@@ -41,6 +41,7 @@ func newTrackerFixture(t *testing.T) *trackerFixture {
 	f.root = root.(*DirINode)
 	f.tracker = f.fs.tracker
 	f.tracker.heapLimit = func() uint64 { return 100 }
+	f.tracker.evictPercent, f.tracker.refusePercent = 65, 85
 	f.tracker.heapLive = func() uint64 { return f.heapLive }
 	f.tracker.collect = func() { f.collections++ }
 	f.tracker.invalidate = func(parent fs.Node, name string) error {
@@ -309,6 +310,7 @@ func TestNegativeCacheIsBounded(t *testing.T) {
 }
 
 func TestNodesMemoryPercentsValidation(t *testing.T) {
+	assert.Nil(t, validateNodesMemoryPercents(EvictNodesMemoryPercent, RefuseNodesMemoryPercent))
 	assert.Nil(t, validateNodesMemoryPercents(65, 85))
 	assert.Nil(t, validateNodesMemoryPercents(1, 100))
 	assert.NotNil(t, validateNodesMemoryPercents(0, 85))
