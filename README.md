@@ -27,6 +27,8 @@ Options:
         Enable FUSE default_permissions option. If disabled, permissions are not checked by kernel and only checked on server side (default true)
   -enablePageCache
         Enable Linux Page Cache
+  -evictNodesMemoryPercent int
+        When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted (default 60)
   -fallBackGroup string
         Local group name if the DFS group is not found on the local file system (default "root")
   -fallBackUser string
@@ -49,6 +51,8 @@ Options:
         Log file path. By default the log is written to console
   -logLevel string
         logs to be printed. error, warn, info, debug, trace (default "info")
+  -maxUnreferencedNodes int
+        Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up (default 400000)
   -maxReadaheadBytes int
         Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served (default 65536)
   -numConnections int
@@ -57,6 +61,8 @@ Options:
         Connections added on demand, on top of numConnections, while every connection is busy; a request under a subtree operation keeps its connection busy for as long as the operation runs. An added connection stays open until the mount exits. 0 disables (default 20)
   -readOnly
         Enables mount with readonly
+  -refuseNodesMemoryPercent int
+        When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off (default 90)
   -retryMaxAttempts int
         Maxumum retry attempts for failed operations (default 10)
   -retryMaxDelay duration
@@ -119,6 +125,47 @@ An added connection stays open until the mount exits. The namenode closes
 idle connections only once it holds `ipc.client.idlethreshold` (4000) of
 them, so size the limit with the number of mounts in mind.
 `-numExtraConnections 0` turns adding connections off.
+
+Memory
+------
+
+The mount keeps one node in memory for every file and directory the kernel
+holds, and the kernel holds everything a program has looked up until the
+kernel itself runs short of memory. That memory is charged to the container
+of the program, so the mount's own container can run out first.
+
+At start the mount reads its container's memory limit and sets the Go soft
+memory limit to 65% of it. `GOMEMLIMIT` in the environment overrides this.
+Without a container limit and without `GOMEMLIMIT` nothing below applies.
+
+While the live heap is above `-evictNodesMemoryPercent` (60) of the soft
+limit, the mount asks the kernel to give up files that are not open, the
+oldest first, up to 2000 every half second. A program that uses such a file again
+costs one more request to the namenode. Entries of a directory listing that no
+program has looked up yet are dropped at once, and listings keep none while
+the heap is above the mark.
+
+Directories are never given up this way: the kernel would also drop the
+directory's name, and a process whose working directory it is would get
+`ENOENT` from `getcwd()`. A directory node stays until the kernel forgets it
+on its own, so the number of directories the kernel holds at once is limited
+by the memory of the mount's container, at about 700 bytes each.
+
+If the live heap still passes `-refuseNodesMemoryPercent` (90), requests that
+need a new node fail with `ENOMEM`: a lookup of an entry the mount does not
+hold, a directory listing, create and mkdir. Open files and entries the mount
+already holds keep working. The mount accepts new entries again once the live
+heap is back below `-evictNodesMemoryPercent`.
+
+Entries of a directory listing that no program has looked up yet are kept
+for `-cacheAttrsTimeSecs`, at most `-maxUnreferencedNodes` (400000) of them,
+about 240 MB when all are in use.
+
+Every minute the mount logs its node counts at INFO:
+
+```
+Nodes: unreferenced=0 files=1204 dirs=87 heapLive=48211456 heapLimit=697932185 evicting=false refusing=false refused=0 forgotten=3020 fileEvictions=0 outOfMemory=0
+```
 
 Virtual Directories
 -------------------

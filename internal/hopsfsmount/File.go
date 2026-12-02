@@ -51,6 +51,7 @@ type FileINode struct {
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
+	trackedNode
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
 	readAccessCheckedAt   time.Time // when it passed (protected by fileMutex)
@@ -61,7 +62,7 @@ var _ fs.Node = (*FileINode)(nil)
 var _ fs.NodeOpener = (*FileINode)(nil)
 var _ fs.NodeFsyncer = (*FileINode)(nil)
 var _ fs.NodeSetattrer = (*FileINode)(nil)
-var _ fs.NodeForgetter = (*FileINode)(nil)
+var _ fs.NodeRegistrar = (*FileINode)(nil)
 
 // Retuns absolute path of the file in HDFS namespace
 func (file *FileINode) AbsolutePath() string {
@@ -94,7 +95,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 
 	// No local proxy - use cache or fetch from backend
 	if file.FileSystem.Clock.Now().After(file.Attrs.Expires) {
-		_, err := parentStatInodeInHopsFS(file.Parent, GetattrFile, file.Attrs.Name, &file.Attrs)
+		err := refreshAttrsFromParent(file.Parent, file, GetattrFile, file.Attrs.Name, &file.Attrs)
 		if err != nil {
 			if err == syscall.ENOENT {
 				// A file this mount knew has gone from the backend: the one
@@ -157,8 +158,8 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 
 // close staging file
 // Called with fileHandleMutex held by RemoveHandle()
-// Note: pendingDFSWriter is always nil here — it is closed synchronously in
-// flushToDFS() (called from Flush) before Release/closeStaging runs.
+// Note: pendingDFSWriter is not closed here: Flush closes it, or Release when
+// no Flush did.
 func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
@@ -417,15 +418,12 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	return nil
 }
 
-// Responds on FUSE request to forget inode
-// Lock order: fileMutex (2) alone
-func (file *FileINode) Forget() {
-	file.lockFile()
-	defer file.unlockFile()
-	// see comment in Dir.go for Forget handler
-	// ask parent to remove me from the children list
-	// logger.Debug(fmt.Sprintf("Forget for file %s", file.Attrs.Name), nil)
-	// file.Parent.removeChildInode(Forget, file.Attrs.Name)
+func (file *FileINode) Register() bool {
+	return file.FileSystem.tracker.register(&file.trackedNode, false)
+}
+
+func (file *FileINode) Unregister() {
+	file.FileSystem.tracker.unregister(&file.trackedNode, false)
 }
 
 // Lock order: fileHandleMutex (1) alone
@@ -433,6 +431,17 @@ func (file *FileINode) countActiveHandles() int {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 	return len(file.activeHandles)
+}
+
+// inUse reports whether the file has an open handle or is being opened or
+// closed right now. It never waits: an open holds fileHandleMutex for the
+// length of a download.
+func (file *FileINode) inUse() bool {
+	if !file.fileHandleMutex.TryLock() {
+		return true
+	}
+	defer file.fileHandleMutex.Unlock()
+	return len(file.activeHandles) > 0
 }
 
 func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*os.File, error) {

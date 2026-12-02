@@ -57,6 +57,10 @@ var NameNodeDialTimeout time.Duration = 30 * time.Second
 var NameNodeTCPUserTimeout time.Duration = 30 * time.Second
 var MaxReadaheadBytes int = 64 * 1024
 
+var MaxUnreferencedNodes int = 400000
+var EvictNodesMemoryPercent int = 60
+var RefuseNodesMemoryPercent int = 90
+
 const maxReadaheadBytesLimit = 8 * 1024 * 1024
 
 func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
@@ -100,6 +104,10 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.DurationVar(&StagingCacheStatsReportingInterval, "stagingCacheStatsReportingInterval", 0, "Interval for cache hit ratio reporting (0 to disable, e.g., 1m for every minute)")
 	flag.IntVar(&MaxReadaheadBytes, "maxReadaheadBytes", 64*1024, "Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served")
 
+	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 400000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up")
+	flag.IntVar(&EvictNodesMemoryPercent, "evictNodesMemoryPercent", 60, "When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted")
+	flag.IntVar(&RefuseNodesMemoryPercent, "refuseNodesMemoryPercent", 90, "When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off")
+
 	flag.Usage = usage
 	flag.Parse()
 
@@ -132,6 +140,14 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	}
 
 	if err := validateMaxReadaheadBytes(MaxReadaheadBytes); err != nil {
+		log.Fatalf("Invalid config. %v", err)
+	}
+
+	if MaxUnreferencedNodes < 0 {
+		log.Fatalf("Invalid config. maxUnreferencedNodes can not be negative")
+	}
+
+	if err := validateNodesMemoryPercents(EvictNodesMemoryPercent, RefuseNodesMemoryPercent); err != nil {
 		log.Fatalf("Invalid config. %v", err)
 	}
 
@@ -252,6 +268,13 @@ func GetMountOptions(ro bool) []fuse.MountOption {
 func validateMaxReadaheadBytes(bytes int) error {
 	if bytes < 1 || bytes > maxReadaheadBytesLimit {
 		return fmt.Errorf("maxReadaheadBytes must be between 1 and %d, got %d", maxReadaheadBytesLimit, bytes)
+	}
+	return nil
+}
+
+func validateNodesMemoryPercents(evict, refuse int) error {
+	if evict < 1 || refuse > 100 || evict >= refuse {
+		return fmt.Errorf("evictNodesMemoryPercent must be at least 1 and below refuseNodesMemoryPercent, which is at most 100, got %d and %d", evict, refuse)
 	}
 	return nil
 }

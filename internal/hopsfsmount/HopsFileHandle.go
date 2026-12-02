@@ -163,6 +163,10 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 // returning from close(). Only Flush() is synchronous and guarantees data is uploaded
 // before the close() syscall returns. Calling flushToDFS here would mean retries could
 // happen after close() returns, breaking application expectations.
+// A new file's DFS writer that no Flush consumed is closed here once the last
+// handle is gone: it holds the file's lease. That is the case for a handle the
+// kernel never received (a failed CREATE, released by Dir.Create or by the
+// fuse library), for which no FLUSH comes.
 // Lock order: dataMutex (3) → fileHandleMutex (1) via RemoveHandle
 func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.lockData()
@@ -172,24 +176,15 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.InvalidateMetadataCache()
 	fh.File.RemoveHandle(fh)
 
-	logger.Info("Closed file handle ", fh.logInfo(logger.Fields{Operation: Close, Flags: fh.fileFlags, TotalBytesRead: fh.tatalBytesRead, TotalBytesWritten: fh.totalBytesWritten}))
-	return nil
-}
-
-// abandon closes a handle the kernel never received, after a failed CREATE,
-// for which neither FLUSH nor RELEASE will come. A new file's DFS writer is
-// closed here too, since only Flush closes it otherwise and it holds the
-// file's lease.
-func (fh *FileHandle) abandon(ctx context.Context) {
-	fh.File.lockData()
-	if w := fh.File.pendingDFSWriter; w != nil {
+	if w := fh.File.pendingDFSWriter; w != nil && fh.File.countActiveHandles() == 0 {
 		fh.File.pendingDFSWriter = nil
 		if err := w.Close(); err != nil {
-			logger.Error("Failed to close the DFS writer of a failed create", fh.logInfo(logger.Fields{Operation: Create, Error: err}))
+			logger.Error("Failed to close the unused DFS writer of a new file", fh.logInfo(logger.Fields{Operation: Close, Error: err}))
 		}
 	}
-	fh.File.unlockData()
-	fh.Release(ctx, nil)
+
+	logger.Info("Closed file handle ", fh.logInfo(logger.Fields{Operation: Close, Flags: fh.fileFlags, TotalBytesRead: fh.tatalBytesRead, TotalBytesWritten: fh.totalBytesWritten}))
+	return nil
 }
 
 func (fh *FileHandle) Poll(ctx context.Context, req *fuse.PollRequest, resp *fuse.PollResponse) error {

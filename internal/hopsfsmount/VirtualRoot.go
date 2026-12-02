@@ -4,7 +4,6 @@ package hopsfsmount
 
 import (
 	"fmt"
-	"os"
 	"path"
 	"syscall"
 
@@ -46,7 +45,6 @@ var _ fs.NodeStringLookuper = (*VirtualDirINode)(nil)
 var _ fs.NodeMkdirer = (*VirtualDirINode)(nil)
 var _ fs.NodeRemover = (*VirtualDirINode)(nil)
 var _ fs.NodeRenamer = (*VirtualDirINode)(nil)
-var _ fs.NodeForgetter = (*VirtualDirINode)(nil)
 var _ fs.NodeSymlinker = (*VirtualDirINode)(nil)
 var _ fs.NodeReadlinker = (*VirtualDirINode)(nil)
 var _ fs.NodeLinker = (*VirtualDirINode)(nil)
@@ -238,6 +236,7 @@ func (dir *VirtualDirINode) ensureSyntheticDirectoryChild(operation string, relP
 		config:  dir.config,
 		relPath: relPath,
 	}
+	node.trackedNode.init(node, dir, name)
 	dir.adoptChildInode(operation, name, node)
 	return node, nil
 }
@@ -307,43 +306,7 @@ func (dir *VirtualDirINode) rejectMutation(operation, candidatePath string) erro
 // are wired with dir as their Parent so AbsolutePath() walks up through the synthetic
 // chain to the correct backend path.
 func (dir *VirtualDirINode) addOrUpdateChildInodeAttrs(operation, name string, attrs Attrs) fs.Node {
-	dir.lockChildrenMutex()
-	defer dir.unlockChildrenMutex()
-
-	if dir.children == nil {
-		dir.children = make(map[string]fs.Node)
-	}
-
-	shouldBeDir := (attrs.Mode & os.ModeDir) != 0
-	if node, ok := dir.children[name]; ok {
-		if shouldBeDir {
-			if dnode, ok := (node).(*DirINode); ok {
-				dnode.Attrs = attrs
-				logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Update ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-				return node
-			}
-			node = newDirINode(dir.FileSystem, dir, attrs)
-		} else {
-			if fnode, ok := (node).(*FileINode); ok {
-				fnode.Attrs = attrs
-				logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Update ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-				return node
-			}
-			node = &FileINode{FileSystem: dir.FileSystem, Parent: dir, Attrs: attrs}
-		}
-		dir.children[name] = node
-		logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Replace ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-		return node
-	}
-	var node fs.Node
-	if shouldBeDir {
-		node = newDirINode(dir.FileSystem, dir, attrs)
-	} else {
-		node = &FileINode{FileSystem: dir.FileSystem, Parent: dir, Attrs: attrs}
-	}
-	dir.children[name] = node
-	logger.Debug("Children's List. addOrUpdateChildInodeAttrs. Add ", logger.Fields{Operation: operation, Child: name, NumChildren: len(dir.children)})
-	return node
+	return dir.addOrUpdateChild(dir, name, attrs, false)
 }
 
 // ============================================================================
@@ -488,6 +451,7 @@ func (filesystem *FileSystem) ensureVirtualRootChild(dir *DirINode, virtualDirec
 		config:  virtualDirectory,
 		relPath: "",
 	}
+	node.trackedNode.init(node, dir, virtualDirectory.Name)
 	dir.adoptChildInode(Lookup, virtualDirectory.Name, node)
 	return node, nil
 }

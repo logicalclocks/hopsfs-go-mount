@@ -12,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 
-	"bazil.org/fuse/fs"
 	_ "bazil.org/fuse/fs/fstestutil"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
@@ -21,6 +20,7 @@ import (
 func main() {
 	retryPolicy := hopsfsmount.NewDefaultRetryPolicy(hopsfsmount.WallClock{})
 	hopsfsmount.ParseArgsAndInitLogger(retryPolicy)
+	hopsfsmount.SetMemoryLimitFromCgroup()
 
 	// Initialize connection username once at startup
 	if err := hopsfsmount.InitConnectionUser(); err != nil {
@@ -128,7 +128,7 @@ func main() {
 			retryPolicy.MaxDelay = 0
 		}
 	}()
-	err = fs.Serve(c, fileSystem)
+	err = fileSystem.Serve(c)
 	if err != nil {
 		logger.Fatal(fmt.Sprintf("Failed to serve FS. Error: %v", err), nil)
 	}
