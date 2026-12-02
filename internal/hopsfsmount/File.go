@@ -92,7 +92,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 
 	// No local proxy - use cache or fetch from backend
 	if file.FileSystem.Clock.Now().After(file.Attrs.Expires) {
-		_, err := parentStatInodeInHopsFS(file.Parent, GetattrFile, file.Attrs.Name, &file.Attrs)
+		err := refreshAttrsFromParent(file.Parent, file, GetattrFile, file.Attrs.Name, &file.Attrs)
 		if err != nil {
 			if err == syscall.ENOENT {
 				// A file this mount knew has gone from the backend: the one

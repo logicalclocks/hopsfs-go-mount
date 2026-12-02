@@ -57,7 +57,7 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	defer dir.unlockMutex()
 
 	if dir.Parent != nil && dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
-		_, err := parentStatInodeInHopsFS(dir.Parent, GetattrDir, dir.Attrs.Name, &dir.Attrs)
+		err := refreshAttrsFromParent(dir.Parent, dir, GetattrDir, dir.Attrs.Name, &dir.Attrs)
 		if err != nil {
 			return err
 		}

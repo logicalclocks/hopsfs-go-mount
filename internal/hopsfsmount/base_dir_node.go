@@ -253,6 +253,24 @@ func parentStatInodeInHopsFS(parent Pather, operation, name string, attrs *Attrs
 	return nil, syscall.ENOENT
 }
 
+// refreshAttrsFromParent re-stats the node self through its parent, for an
+// Attr request. After a failed stat the parent has dropped self's entry, so
+// the next stat that succeeds makes a new node under the name. No request
+// hands that node to the kernel and no listing made it, so nothing would ever
+// free it: it is dropped here.
+func refreshAttrsFromParent(parent Pather, self fs.Node, operation, name string, attrs *Attrs) error {
+	node, err := parentStatInodeInHopsFS(parent, operation, name, attrs)
+	if err != nil {
+		return err
+	}
+	if tn := trackedOf(node); node != self && tn != nil && tn.is(nodeNew) {
+		dir := baseOf(parent)
+		dir.removeChildIfSame(name, node)
+		dir.FileSystem.tracker.retire(tn)
+	}
+	return nil
+}
+
 // syntheticInodeBase places all synthetic inode numbers in [2^62, 2^63), well above
 // any plausible HopsFS backend inode (which grow monotonically from a small base)
 // and within the positive range of a signed 64-bit integer.

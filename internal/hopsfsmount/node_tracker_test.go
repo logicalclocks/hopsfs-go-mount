@@ -345,6 +345,37 @@ func TestListingFeedsTheLookupsThatFollow(t *testing.T) {
 	assert.Equal(t, 1, fileSystem.tracker.unreferenced.len)
 }
 
+// A failed stat drops the entry of a node the kernel still holds. The next
+// stat that succeeds must not leave a second node behind that nothing frees.
+func TestAttrRefreshAfterAFailedOneLeavesNoNodeBehind(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	r, _ := fileSystem.Root()
+	root := r.(*DirINode)
+	expired := mockClock.Now().Add(-time.Second)
+	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Name: "f", Mode: 0644, Expires: expired}).(*FileINode)
+	assert.True(t, file.Register())
+	dir := root.addOrUpdateChildInodeAttrs("test", "d", Attrs{Name: "d", Mode: os.ModeDir | 0755, Expires: expired}).(*DirINode)
+	assert.True(t, dir.Register())
+
+	for _, c := range []struct {
+		name string
+		node fs.Node
+		mode os.FileMode
+	}{{"f", file, 0644}, {"d", dir, os.ModeDir | 0755}} {
+		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{}, syscall.EIO)
+		assert.Equal(t, syscall.EIO, c.node.Attr(nil, &fuse.Attr{}))
+		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{Name: c.name, Mode: c.mode, Expires: expired}, nil)
+		assert.Nil(t, c.node.Attr(nil, &fuse.Attr{}))
+		assert.Nil(t, root.getChildInode("test", c.name), "no replacement node is kept")
+	}
+	assert.True(t, file.is(nodeReferenced))
+	assert.True(t, dir.is(nodeReferenced))
+}
+
 func TestNegativeCacheIsBounded(t *testing.T) {
 	f := newTrackerFixture(t)
 	for i := 0; i < 3*maxNegativeCacheEntries; i++ {
