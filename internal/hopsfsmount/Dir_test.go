@@ -254,6 +254,36 @@ func TestCreateOfANewFileClosesItsWriterWhenTheFinalStatFails(t *testing.T) {
 	assert.Nil(t, file.pendingDFSWriter)
 }
 
+// The fuse library releases the handle of a CREATE it could not answer, with
+// no FLUSH before it.
+func TestReleaseOfANewFileClosesItsWriterWhenNoFlushCame(t *testing.T) {
+	originalCache := StagingCache
+	t.Cleanup(func() { StagingCache = originalCache })
+	StagingCache = nil
+
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	root, _ := fs.Root()
+
+	hdfswriter := NewMockHdfsWriter(mockCtrl)
+	hdfswriter.EXPECT().Close().Return(nil)
+	hdfsAccessor.EXPECT().CreateFileWithGroup("/newfile", gomock.Any(), false, gomock.Any()).Return(hdfswriter, nil)
+	hdfsAccessor.EXPECT().Stat("/newfile").Return(Attrs{Name: "newfile", Mode: os.FileMode(0644)}, nil)
+
+	node, handle, err := root.(*DirINode).Create(nil, &fuse.CreateRequest{Name: "newfile",
+		Flags: fuse.OpenReadWrite | fuse.OpenCreate, Mode: os.FileMode(0644)}, &fuse.CreateResponse{})
+	assert.Nil(t, err)
+	file := node.(*FileINode)
+	assert.NotNil(t, file.pendingDFSWriter)
+
+	assert.Nil(t, handle.(*FileHandle).Release(nil, &fuse.ReleaseRequest{}))
+	assert.Equal(t, 0, file.countActiveHandles())
+	assert.Nil(t, file.pendingDFSWriter)
+}
+
 // Testing that Mkdir invalidates negative cache
 func TestNegativeCacheInvalidatedByMkdir(t *testing.T) {
 	mockCtrl := gomock.NewController(t)

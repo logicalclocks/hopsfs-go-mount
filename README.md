@@ -141,7 +141,9 @@ Without a container limit and without `GOMEMLIMIT` nothing below applies.
 While the live heap is above `-evictNodesMemoryPercent` (60) of the soft
 limit, the mount asks the kernel to give up files that are not open, the
 oldest first, up to 2000 every half second. A program that uses such a file again
-costs one more request to the namenode.
+costs one more request to the namenode. Entries of a directory listing that no
+program has looked up yet are dropped at once, and listings keep none while
+the heap is above the mark.
 
 Directories are never given up this way: the kernel would also drop the
 directory's name, and a process whose working directory it is would get

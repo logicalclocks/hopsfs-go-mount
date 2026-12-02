@@ -71,7 +71,9 @@ func (f *trackerFixture) dir(parent *DirINode, name string) *DirINode {
 	return dir
 }
 
+// pass is one tick of the worker: a pressure measurement and a pass.
 func (f *trackerFixture) pass() {
+	f.tracker.measurePressure()
 	f.tracker.pass(f.clock.Now())
 }
 
@@ -193,18 +195,60 @@ func TestNewNodesAreRefusedFromTheRefuseMarkUntilBelowTheEvictionMark(t *testing
 	assert.Equal(t, int64(2), f.tracker.stats.outOfMemory.Load())
 }
 
+// The Go memory limit is soft, so the live heap can be above 100% of it.
+func TestRefusePercentOf100TurnsRefusalOff(t *testing.T) {
+	f := newTrackerFixture(t)
+	f.tracker.refusePercent = 100
+	f.heapLive = 150
+	f.pass()
+	assert.False(t, f.tracker.refusesNewNodes())
+	assert.True(t, f.tracker.evicting.Load())
+}
+
+func TestListedNodesAreDroppedAndNotMadeUnderPressure(t *testing.T) {
+	f := newTrackerFixture(t)
+	listed := f.listed(f.root, "listed")
+	held := f.file(f.root, "held")
+
+	f.heapLive = 66
+	f.pass()
+	f.pass()
+	assert.Equal(t, 0, f.tracker.unreferenced.len, "dropped before its attributes expire")
+	assert.True(t, nodeIsDead(listed))
+	assert.Nil(t, f.root.getChildInode("test", "listed"))
+	assert.Equal(t, fs.Node(held), f.root.getChildInode("test", "held"))
+	assert.Nil(t, f.listed(f.root, "another"))
+
+	f.heapLive = 65
+	f.pass()
+	assert.NotNil(t, f.listed(f.root, "another"))
+}
+
+// An open holds the handle lock for the length of a download.
+func TestEvictionSkipsAFileThatIsBeingOpenedWithoutWaiting(t *testing.T) {
+	f := newTrackerFixture(t)
+	busy := f.file(f.root, "busy")
+	f.file(f.root, "idle")
+	busy.lockFileHandles()
+	defer busy.unlockFileHandles()
+
+	f.heapLive = 66
+	f.pass()
+	assert.Equal(t, []invalidation{{f.root, "idle"}}, f.invalidated)
+}
+
 // Without a collection the live heap reading never changes, so a mount that
 // refuses all new work would refuse it for ever.
 func TestLiveHeapIsMeasuredAgainWhileUnderPressure(t *testing.T) {
 	f := newTrackerFixture(t)
 	f.heapLive = 50
-	for i := 0; i < 2*collectEveryPasses; i++ {
+	for i := 0; i < 2*collectEveryMeasurements; i++ {
 		f.pass()
 	}
 	assert.Equal(t, 0, f.collections, "no forced collection without pressure")
 
 	f.heapLive = 70
-	for i := 0; i < 2*collectEveryPasses; i++ {
+	for i := 0; i < 2*collectEveryMeasurements; i++ {
 		f.pass()
 	}
 	assert.Equal(t, 2, f.collections)
@@ -212,7 +256,7 @@ func TestLiveHeapIsMeasuredAgainWhileUnderPressure(t *testing.T) {
 	f.heapLive = 90
 	f.pass()
 	f.collections = 0
-	for i := 0; i < 2*collectEveryPassesRefusing; i++ {
+	for i := 0; i < 2*collectEveryMeasurementsRefusing; i++ {
 		f.pass()
 	}
 	assert.Equal(t, 2, f.collections, "more often while new nodes are refused")

@@ -155,8 +155,8 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 
 // close staging file
 // Called with fileHandleMutex held by RemoveHandle()
-// Note: pendingDFSWriter is always nil here — it is closed synchronously in
-// flushToDFS() (called from Flush) before Release/closeStaging runs.
+// Note: pendingDFSWriter is not closed here: Flush closes it, or Release when
+// no Flush did.
 func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
@@ -428,6 +428,17 @@ func (file *FileINode) countActiveHandles() int {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 	return len(file.activeHandles)
+}
+
+// inUse reports whether the file has an open handle or is being opened or
+// closed right now. It never waits: an open holds fileHandleMutex for the
+// length of a download.
+func (file *FileINode) inUse() bool {
+	if !file.fileHandleMutex.TryLock() {
+		return true
+	}
+	defer file.fileHandleMutex.Unlock()
+	return len(file.activeHandles) > 0
 }
 
 func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*os.File, error) {

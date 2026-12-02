@@ -34,8 +34,10 @@ const (
 )
 
 const (
-	// How often the worker runs a pass. A pass that takes longer delays the
-	// next one; passes do not overlap.
+	// How often the worker runs a pass, and how often it measures memory
+	// pressure. A pass that takes longer delays the next one; passes do not
+	// overlap. Pressure is measured on a goroutine of its own, since a pass
+	// can wait on the kernel for seconds.
 	passInterval = 500 * time.Millisecond
 
 	// Files the kernel is asked to drop per pass under memory pressure. The
@@ -46,9 +48,10 @@ const (
 
 	// The live heap is only measured by a collection, and nothing triggers one
 	// while the mount is idle or refusing work. Under pressure the worker runs
-	// one every 5 seconds, and every second while it refuses new nodes.
-	collectEveryPasses         = 10
-	collectEveryPassesRefusing = 2
+	// one every 10 measurements (5 seconds), and every 2 (one second) while it
+	// refuses new nodes.
+	collectEveryMeasurements         = 10
+	collectEveryMeasurementsRefusing = 2
 
 	// One statistics line per minute.
 	statsEveryPasses = 120
@@ -149,9 +152,9 @@ type trackerStats struct {
 }
 
 // nodeTracker follows which nodes the kernel holds and removes the others.
-// Under memory pressure it asks the kernel to give up files, never
-// directories: dropping a directory's entry makes getcwd fail for a process
-// whose working directory it is.
+// Under memory pressure it drops the nodes the kernel does not hold and asks
+// the kernel to give up files, never directories: dropping a directory's entry
+// makes getcwd fail for a process whose working directory it is.
 //
 // mu is a leaf lock: nothing else is locked and no call into the FUSE server
 // is made while it is held. Register and Unregister take it with the server's
@@ -159,8 +162,8 @@ type trackerStats struct {
 type nodeTracker struct {
 	clock           Clock
 	maxUnreferenced int
-	evictPercent    uint64        // of heapLimit: above it files are evicted
-	refusePercent   uint64        // of heapLimit: above it new nodes are refused
+	evictPercent    uint64 // of heapLimit: above it files are evicted
+	refusePercent   uint64 // of heapLimit: above it new nodes are refused
 	heapLive        func() uint64
 	heapLimit       func() uint64 // 0: no limit, so no eviction and no refusal
 	collect         func()
@@ -172,10 +175,10 @@ type nodeTracker struct {
 	dirs         int      // referenced directories
 	dead         []*trackedNode
 
-	// Written by the worker only.
-	evicting atomic.Bool
-	refusing atomic.Bool
-	passes   int
+	// Written by measurePressure only.
+	evicting     atomic.Bool
+	refusing     atomic.Bool
+	measurements int
 
 	stats trackerStats
 }
@@ -212,8 +215,12 @@ func softMemoryLimit() uint64 {
 }
 
 // addListed puts a node made by a listing on the unreferenced list. It returns
-// false, leaving the node untouched, when the list is full.
+// false, leaving the node untouched, when the list is full or memory is under
+// pressure.
 func (t *nodeTracker) addListed(tn *trackedNode, expires time.Time) bool {
+	if t.evicting.Load() {
+		return false
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.unreferenced.len >= t.maxUnreferenced {
@@ -302,11 +309,13 @@ type eviction struct {
 }
 
 // pass does one round of the worker's jobs: drop expired unreferenced nodes,
-// detach dead nodes from their parents, and under memory pressure ask the
-// kernel to give files up.
+// detach dead nodes from their parents, and under memory pressure drop every
+// unreferenced node, which takes no kernel call, and ask the kernel to give
+// files up.
 func (t *nodeTracker) pass(now time.Time) {
+	evicting := t.evicting.Load()
 	t.mu.Lock()
-	for tn := t.unreferenced.head; tn != nil && now.After(tn.expires); tn = t.unreferenced.head {
+	for tn := t.unreferenced.head; tn != nil && (evicting || now.After(tn.expires)); tn = t.unreferenced.head {
 		t.unreferenced.remove(tn)
 		tn.state.Store(int32(nodeDead))
 		t.dead = append(t.dead, tn)
@@ -324,26 +333,26 @@ func (t *nodeTracker) pass(now time.Time) {
 		d.parent.removeChildIfSame(d.name, d.node)
 	}
 
-	t.passes++
-	t.measurePressure()
-	if t.evicting.Load() {
+	if evicting {
 		t.evictOldestFiles()
 	}
 }
 
-// measurePressure sets evicting and refusing from the live heap. Called
-// without mu: a collection can take long, and Register waits on mu with the
+// measurePressure sets evicting and refusing from the live heap. A refusal
+// percent of 100 turns refusal off: the limit is soft, so the live heap can
+// pass it. Called without mu: a collection can take long, and Register waits on mu with the
 // FUSE server's node table locked.
 func (t *nodeTracker) measurePressure() {
 	limit := t.heapLimit()
 	if limit == 0 {
 		return
 	}
-	every := collectEveryPasses
+	every := collectEveryMeasurements
 	if t.refusing.Load() {
-		every = collectEveryPassesRefusing
+		every = collectEveryMeasurementsRefusing
 	}
-	if t.evicting.Load() && t.passes%every == 0 {
+	t.measurements++
+	if t.evicting.Load() && t.measurements%every == 0 {
 		t.collect()
 	}
 	live := t.heapLive()
@@ -352,7 +361,7 @@ func (t *nodeTracker) measurePressure() {
 		if t.refusing.Swap(false) {
 			logger.Warn("Memory is back below the eviction mark, new files and directories are accepted again", nil)
 		}
-	} else if live > limit/100*t.refusePercent && !t.refusing.Swap(true) {
+	} else if t.refusePercent < 100 && live > limit/100*t.refusePercent && !t.refusing.Swap(true) {
 		logger.Warn(fmt.Sprintf("Live heap %d of limit %d: requests for new files and directories fail with ENOMEM until files the kernel holds are released", live, limit), nil)
 	}
 }
@@ -375,7 +384,7 @@ func (t *nodeTracker) evictOldestFiles() {
 	for _, e := range evictions {
 		// The kernel drops the name whatever it refers to by now, so a file
 		// that was renamed or replaced meanwhile is left alone.
-		if e.file.countActiveHandles() > 0 || !e.parent.hasChild(e.name, e.file) {
+		if e.file.inUse() || !e.parent.hasChild(e.name, e.file) {
 			continue
 		}
 		t.stats.fileEvictions.Add(1)
@@ -391,12 +400,16 @@ func (t *nodeTracker) evictOldestFiles() {
 func (t *nodeTracker) start(invalidate func(parent fs.Node, name string) error) {
 	t.invalidate = invalidate
 	go func() {
-		ticker := time.NewTicker(passInterval)
-		defer ticker.Stop()
-		for {
-			<-ticker.C
+		for range time.Tick(passInterval) {
+			t.measurePressure()
+		}
+	}()
+	go func() {
+		passes := 0
+		for range time.Tick(passInterval) {
 			t.pass(t.clock.Now())
-			if t.passes%statsEveryPasses == 0 {
+			passes++
+			if passes%statsEveryPasses == 0 {
 				t.logStats()
 			}
 		}

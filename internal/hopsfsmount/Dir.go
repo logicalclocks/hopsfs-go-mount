@@ -259,7 +259,7 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 		logger.Error("File creation failed", logger.Fields{Operation: Create, Path: targetPath, Mode: req.Mode, Flags: req.Flags, Error: err})
 		// NewFileHandle registered the handle, which the kernel never receives.
 		if handle != nil {
-			handle.abandon(ctx)
+			handle.Release(ctx, nil)
 		}
 		dir.discardChild(req.Name, file)
 		return nil, nil, err
