@@ -319,6 +319,32 @@ func TestRenamedNodeIsDetachedFromItsNewParent(t *testing.T) {
 	assert.Nil(t, dst.getChildInode("test", "new"))
 }
 
+// Another client deleted the path and created it again: the node the kernel
+// holds is not the file at that path any more.
+func TestAttrRefreshDoesNotPutANodeBackUnderARecreatedPath(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	r, _ := fileSystem.Root()
+	root := r.(*DirINode)
+	expired := mockClock.Now().Add(-time.Second)
+	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Inode: 10, Name: "f", Mode: 0644, Expires: expired}).(*FileINode)
+	assert.True(t, file.Register())
+
+	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{}, syscall.ENOENT)
+	assert.Equal(t, syscall.ENOENT, file.Attr(nil, &fuse.Attr{}))
+	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 11, Name: "f", Mode: os.ModeDir | 0755, Expires: expired}, nil)
+	assert.Nil(t, file.Attr(nil, &fuse.Attr{}))
+	assert.False(t, root.hasChild("f", file))
+
+	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 11, Name: "f", Mode: os.ModeDir | 0755}, nil)
+	node, err := root.Lookup(nil, "f")
+	assert.Nil(t, err)
+	assert.IsType(t, &DirINode{}, node)
+}
+
 func TestRenameDoesNotKeepASourceThatExpiredMeanwhile(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockClock := &MockClock{}

@@ -239,7 +239,9 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 // refreshAttrsFromParent stats the backend for the node self, the child name
 // of parent, for an Attr request. It makes no node: one made here would be
 // handed to nobody. A failed stat drops the name's entry, as in a lookup, and
-// the next one that succeeds puts self back while the name is still free.
+// the next one that succeeds puts self back while the name is still free and
+// the path is still the same backend inode: a path that was deleted and
+// created again is another file, or a directory.
 func refreshAttrsFromParent(parent Pather, self fs.Node, operation, name string, attrs *Attrs) error {
 	dir := baseOf(parent)
 	if dir == nil {
@@ -256,13 +258,16 @@ func refreshAttrsFromParent(parent Pather, self fs.Node, operation, name string,
 		}
 		return err
 	}
+	sameInode := a.Inode == attrs.Inode
 	*attrs = a
 	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: attrs.Size,
 		IsDir: attrs.Mode.IsDir(), IsRegular: attrs.Mode.IsRegular()})
 
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
-	if _, taken := dir.children[name]; !taken && !nodeIsDead(self) {
+	// The name exists, whatever an earlier failed stat recorded.
+	delete(dir.negativeCache, name)
+	if _, taken := dir.children[name]; !taken && sameInode && !nodeIsDead(self) {
 		if dir.children == nil {
 			dir.children = make(map[string]fs.Node)
 		}
