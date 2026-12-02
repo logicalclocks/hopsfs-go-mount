@@ -94,9 +94,9 @@ This matters for collision handling. If the backend already has a real child wit
 
 ## Metadata and Ownership
 
-Synthetic nodes reuse backend metadata for the real path they represent.
+Synthetic nodes reuse backend metadata. The virtual root takes it from the mounted directory (`-srcDir`), and every synthetic branch below it from the backend path it represents.
 
-That means the synthetic directory and its children present ownership and mode bits that match the corresponding HopsFS objects instead of the container user.
+That means the synthetic directory and its children present ownership and mode bits that match HopsFS objects instead of the container user.
 
 To avoid repeated backend stats, synthetic metadata is cached and refreshed on expiry.
 

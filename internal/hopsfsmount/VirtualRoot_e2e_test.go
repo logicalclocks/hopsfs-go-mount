@@ -27,7 +27,6 @@ import (
 	"testing"
 	"time"
 
-	"bazil.org/fuse/fs/fstestutil"
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
 
@@ -181,12 +180,11 @@ func withVirtualMount(t testing.TB, srcDir string, virtualConfigs []VirtualDirec
 	}
 
 	mountOptions := GetMountOptions(false)
-	mnt, err := fstestutil.MountedT(t, fileSystem, nil, mountOptions...)
+	mnt, err := mountForTest(t, fileSystem, ".", mountOptions...)
 	if err != nil {
-		t.Fatalf("MountedT: %v", err)
+		t.Fatalf("mountForTest: %v", err)
 	}
 	defer mnt.Close()
-	disablePolling(mnt.Dir)
 	fn(mnt.Dir, hdfsAccessor)
 }
 
