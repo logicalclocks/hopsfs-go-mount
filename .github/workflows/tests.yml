@@ -31,6 +31,8 @@ jobs:
 
     - name: Jenkins
       env:
-        SHA: ${{ github.event.pull_request.head.sha }}
+        # The pull request merged into master, as GitHub prepares it under
+        # refs/pull/<n>/merge: the build tests what would land.
+        SHA: ${{ github.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: hopsfs-standalone/ci/jenkins-run.sh hopsfs-go-mount-pull "$SHA" "$PR_NUMBER"
