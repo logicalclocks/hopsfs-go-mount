@@ -3,15 +3,14 @@ name: Tests
 on:
   pull_request:
     branches: [ master ]
-  push:
-    branches: [ master ]
-  workflow_dispatch:
+    # synchronize: new commits pushed to the pull request's branch.
+    types: [ opened, synchronize, reopened ]
 
 permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.event.pull_request.number || github.ref }}
+  group: tests-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -32,6 +31,6 @@ jobs:
 
     - name: Jenkins
       env:
-        SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        SHA: ${{ github.event.pull_request.head.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
       run: hopsfs-standalone/ci/jenkins-run.sh hopsfs-go-mount-pull"$SHA" "$PR_NUMBER"
