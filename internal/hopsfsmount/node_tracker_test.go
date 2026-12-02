@@ -319,32 +319,6 @@ func TestRenamedNodeIsDetachedFromItsNewParent(t *testing.T) {
 	assert.Nil(t, dst.getChildInode("test", "new"))
 }
 
-// Another client deleted the path and created it again: the node the kernel
-// holds is not the file at that path any more.
-func TestAttrRefreshDoesNotPutANodeBackUnderARecreatedPath(t *testing.T) {
-	mockCtrl := gomock.NewController(t)
-	mockClock := &MockClock{}
-	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
-	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
-	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
-	r, _ := fileSystem.Root()
-	root := r.(*DirINode)
-	expired := mockClock.Now().Add(-time.Second)
-	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Inode: 10, Name: "f", Mode: 0644, Expires: expired}).(*FileINode)
-	assert.True(t, file.Register())
-
-	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{}, syscall.ENOENT)
-	assert.Equal(t, syscall.ENOENT, file.Attr(nil, &fuse.Attr{}))
-	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 11, Name: "f", Mode: os.ModeDir | 0755, Expires: expired}, nil)
-	assert.Nil(t, file.Attr(nil, &fuse.Attr{}))
-	assert.False(t, root.hasChild("f", file))
-
-	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 11, Name: "f", Mode: os.ModeDir | 0755}, nil)
-	node, err := root.Lookup(nil, "f")
-	assert.Nil(t, err)
-	assert.IsType(t, &DirINode{}, node)
-}
-
 func TestRenameDoesNotKeepASourceThatExpiredMeanwhile(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockClock := &MockClock{}
@@ -391,9 +365,9 @@ func TestListingFeedsTheLookupsThatFollow(t *testing.T) {
 	assert.Equal(t, 1, fileSystem.tracker.unreferenced.len)
 }
 
-// A failed stat drops the entry of a node the kernel still holds. The next
-// stat that succeeds must not make a second node, which nothing would free.
-func TestAttrRefreshAfterAFailedOneMakesNoNode(t *testing.T) {
+// attrRefreshFixture is a root directory with a file and a directory the
+// kernel holds, both with expired attributes.
+func attrRefreshFixture(t *testing.T) (*MockHdfsAccessor, *DirINode, *FileINode, *DirINode, time.Time) {
 	mockCtrl := gomock.NewController(t)
 	mockClock := &MockClock{}
 	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
@@ -402,24 +376,69 @@ func TestAttrRefreshAfterAFailedOneMakesNoNode(t *testing.T) {
 	r, _ := fileSystem.Root()
 	root := r.(*DirINode)
 	expired := mockClock.Now().Add(-time.Second)
-	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Name: "f", Mode: 0644, Expires: expired}).(*FileINode)
+	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Inode: 10, Name: "f", Mode: 0644, Expires: expired}).(*FileINode)
 	assert.True(t, file.Register())
-	dir := root.addOrUpdateChildInodeAttrs("test", "d", Attrs{Name: "d", Mode: os.ModeDir | 0755, Expires: expired}).(*DirINode)
+	dir := root.addOrUpdateChildInodeAttrs("test", "d", Attrs{Inode: 20, Name: "d", Mode: os.ModeDir | 0755, Expires: expired}).(*DirINode)
 	assert.True(t, dir.Register())
+	return hdfsAccessor, root, file, dir, expired
+}
 
+// A failed stat drops the entry of a node the kernel still holds. A stat that
+// succeeds afterwards, however often, must neither make a second node, which
+// nothing would free, nor put the old one back: the name may belong to
+// something else by then.
+func TestAttrRefreshAfterAFailedOneLeavesTheNameFree(t *testing.T) {
+	hdfsAccessor, root, file, dir, expired := attrRefreshFixture(t)
 	for _, c := range []struct {
 		name string
 		node fs.Node
 		mode os.FileMode
 	}{{"f", file, 0644}, {"d", dir, os.ModeDir | 0755}} {
-		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{}, syscall.EIO)
-		assert.Equal(t, syscall.EIO, c.node.Attr(nil, &fuse.Attr{}))
-		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{Name: c.name, Mode: c.mode, Expires: expired}, nil)
+		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{}, syscall.ENOENT)
+		assert.Equal(t, syscall.ENOENT, c.node.Attr(nil, &fuse.Attr{}))
+		// Another client created the path again.
+		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{Inode: 30, Name: c.name, Mode: c.mode, Expires: expired}, nil).Times(2)
 		assert.Nil(t, c.node.Attr(nil, &fuse.Attr{}))
-		assert.True(t, root.hasChild(c.name, c.node), "the node the kernel holds is back under its name, and no other")
+		assert.Nil(t, c.node.Attr(nil, &fuse.Attr{}))
+		assert.Nil(t, root.children[c.name])
+
+		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{Inode: 30, Name: c.name, Mode: c.mode}, nil)
+		node, err := root.Lookup(nil, c.name)
+		assert.Nil(t, err, "not answered from the not-found record of the failed stat")
+		assert.NotEqual(t, c.node, node)
 	}
 	assert.True(t, file.is(nodeReferenced))
 	assert.True(t, dir.is(nodeReferenced))
+}
+
+// Another client replaced a file by a directory, and a directory by a file.
+func TestAttrRefreshUnmapsANodeWhoseTypeChangedOnTheBackend(t *testing.T) {
+	hdfsAccessor, root, file, dir, expired := attrRefreshFixture(t)
+
+	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 30, Name: "f", Mode: os.ModeDir | 0755, Expires: expired}, nil)
+	assert.Nil(t, file.Attr(nil, &fuse.Attr{}))
+	assert.Nil(t, root.children["f"])
+	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 30, Name: "f", Mode: os.ModeDir | 0755}, nil)
+	node, err := root.Lookup(nil, "f")
+	assert.Nil(t, err)
+	assert.IsType(t, &DirINode{}, node)
+
+	hdfsAccessor.EXPECT().Stat("/d").Return(Attrs{Inode: 31, Name: "d", Mode: 0644, Expires: expired}, nil)
+	assert.Nil(t, dir.Attr(nil, &fuse.Attr{}))
+	assert.Nil(t, root.children["d"])
+}
+
+// A refresh of the same file or directory leaves it where it is.
+func TestAttrRefreshKeepsTheNodeMapped(t *testing.T) {
+	hdfsAccessor, root, file, dir, expired := attrRefreshFixture(t)
+	hdfsAccessor.EXPECT().Stat("/f").Return(Attrs{Inode: 10, Name: "f", Mode: 0644, Size: 7, Expires: expired}, nil)
+	attr := fuse.Attr{}
+	assert.Nil(t, file.Attr(nil, &attr))
+	assert.Equal(t, uint64(7), attr.Size)
+	assert.True(t, root.hasChild("f", file))
+	hdfsAccessor.EXPECT().Stat("/d").Return(Attrs{Inode: 20, Name: "d", Mode: os.ModeDir | 0755, Expires: expired}, nil)
+	assert.Nil(t, dir.Attr(nil, &fuse.Attr{}))
+	assert.True(t, root.hasChild("d", dir))
 }
 
 func TestNegativeCacheIsBounded(t *testing.T) {
