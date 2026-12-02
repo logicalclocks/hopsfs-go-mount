@@ -1,0 +1,38 @@
+name: Tests
+
+on:
+  pull_request:
+    branches: [ master ]
+    # synchronize: new commits pushed to the pull request's branch.
+    types: [ opened, synchronize, reopened ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Forks have no runner labelled hopsfs; their runs would queue forever.
+    if: github.repository == 'logicalclocks/hopsfs-go-mount'
+    # thesofa, inside the devnet VPN. The job runs in its Jenkins
+    # (Jenkinsfile), against a real HopsFS, FUSE tests included; see
+    # hopsfs-standalone's ci/RUNNER.md.
+    runs-on: [ self-hosted, hopsfs ]
+    timeout-minutes: 180
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: logicalclocks/hopsfs-standalone
+        ref: main
+        path: hopsfs-standalone
+
+    - name: Jenkins
+      env:
+        # The pull request merged into master, as GitHub prepares it under
+        # refs/pull/<n>/merge: the build tests what would land.
+        SHA: ${{ github.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: hopsfs-standalone/ci/jenkins-run.sh hopsfs-go-mount-pull "$SHA" "$PR_NUMBER"
