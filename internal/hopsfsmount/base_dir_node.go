@@ -5,6 +5,7 @@ package hopsfsmount
 import (
 	"hash/fnv"
 	"os"
+	"path"
 	"sync"
 	"syscall"
 	"time"
@@ -133,6 +134,9 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 		}
 	}
 
+	if listed && tracker.listingFull() {
+		return nil
+	}
 	var node fs.Node
 	var tn *trackedNode
 	if isDir {
@@ -232,41 +236,37 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 	dir.childrenMutex.Unlock()
 }
 
-// inodeStatter is the interface satisfied by directory nodes that can stat their
-// children against the backend. Used by parentStatInodeInHopsFS to dispatch a stat
-// through a parent of unknown concrete type.
-type inodeStatter interface {
-	Pather
-	statInodeInHopsFS(operation, name string, attrs *Attrs) (fs.Node, error)
-}
-
-// parentStatInodeInHopsFS stats name as a child of parent (real or synthetic), dispatching
-// through the concrete type's statInodeInHopsFS so AbsolutePath resolves correctly.
-// Returns ENOENT if parent is nil or does not implement inodeStatter.
-func parentStatInodeInHopsFS(parent Pather, operation, name string, attrs *Attrs) (fs.Node, error) {
-	if parent == nil {
-		return nil, syscall.ENOENT
-	}
-	if statter, ok := parent.(inodeStatter); ok {
-		return statter.statInodeInHopsFS(operation, name, attrs)
-	}
-	return nil, syscall.ENOENT
-}
-
-// refreshAttrsFromParent re-stats the node self through its parent, for an
-// Attr request. After a failed stat the parent has dropped self's entry, so
-// the next stat that succeeds makes a new node under the name. No request
-// hands that node to the kernel and no listing made it, so nothing would ever
-// free it: it is dropped here.
+// refreshAttrsFromParent stats the backend for the node self, the child name
+// of parent, for an Attr request. It makes no node: one made here would be
+// handed to nobody. A failed stat drops the name's entry, as in a lookup, and
+// the next one that succeeds puts self back while the name is still free.
 func refreshAttrsFromParent(parent Pather, self fs.Node, operation, name string, attrs *Attrs) error {
-	node, err := parentStatInodeInHopsFS(parent, operation, name, attrs)
+	dir := baseOf(parent)
+	if dir == nil {
+		return syscall.ENOENT
+	}
+	// parent's own AbsolutePath: a virtual directory answers with its backend path.
+	backendPath := path.Join(parent.AbsolutePath(), name)
+	a, err := dir.FileSystem.getDFSConnector().Stat(backendPath)
 	if err != nil {
+		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: backendPath, Error: err})
+		dir.removeChildInode(operation, name)
+		if err == syscall.ENOENT {
+			dir.addNegativeCacheEntry(name)
+		}
 		return err
 	}
-	if tn := trackedOf(node); node != self && tn != nil && tn.is(nodeNew) {
-		dir := baseOf(parent)
-		dir.removeChildIfSame(name, node)
-		dir.FileSystem.tracker.retire(tn)
+	*attrs = a
+	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: attrs.Size,
+		IsDir: attrs.Mode.IsDir(), IsRegular: attrs.Mode.IsRegular()})
+
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+	if _, taken := dir.children[name]; !taken && !nodeIsDead(self) {
+		if dir.children == nil {
+			dir.children = make(map[string]fs.Node)
+		}
+		dir.children[name] = self
 	}
 	return nil
 }

@@ -214,6 +214,17 @@ func softMemoryLimit() uint64 {
 	return uint64(limit)
 }
 
+// listingFull reports whether addListed would refuse a node, so a listing
+// need not construct one first.
+func (t *nodeTracker) listingFull() bool {
+	if t.evicting.Load() {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.unreferenced.len >= t.maxUnreferenced
+}
+
 // addListed puts a node made by a listing on the unreferenced list. It returns
 // false, leaving the node untouched, when the list is full or memory is under
 // pressure.

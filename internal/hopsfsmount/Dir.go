@@ -478,6 +478,11 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		srcParent.FileSystem.tracker.moved(&dnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, dnode)
 	}
+	// A source the kernel does not hold can expire during the backend call,
+	// and the worker then detaches it from the old parent only.
+	if srcInode != nil && nodeIsDead(srcInode) {
+		dstDir.removeChildIfSame(newName, srcInode)
+	}
 
 	logger.Info("Renamed", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 	return nil

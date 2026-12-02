@@ -319,6 +319,26 @@ func TestRenamedNodeIsDetachedFromItsNewParent(t *testing.T) {
 	assert.Nil(t, dst.getChildInode("test", "new"))
 }
 
+func TestRenameDoesNotKeepASourceThatExpiredMeanwhile(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fileSystem, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	rootNode, _ := fileSystem.Root()
+	root := rootNode.(*DirINode)
+	expires := mockClock.Now().Add(CacheAttrsTimeDuration)
+	listed := root.addOrUpdateChild(root, "old", Attrs{Name: "old", Mode: 0644, Expires: expires}, true)
+
+	hdfsAccessor.EXPECT().Rename2("/old", "/new", gomock.Any()).DoAndReturn(func(string, string, interface{}) error {
+		fileSystem.tracker.pass(expires.Add(time.Second))
+		return nil
+	})
+	assert.Nil(t, root.renameInt(Rename, "old", "new", root, 0))
+	assert.True(t, nodeIsDead(listed))
+	assert.False(t, root.hasChild("new", listed))
+}
+
 func TestListingFeedsTheLookupsThatFollow(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockClock := &MockClock{}
@@ -346,8 +366,8 @@ func TestListingFeedsTheLookupsThatFollow(t *testing.T) {
 }
 
 // A failed stat drops the entry of a node the kernel still holds. The next
-// stat that succeeds must not leave a second node behind that nothing frees.
-func TestAttrRefreshAfterAFailedOneLeavesNoNodeBehind(t *testing.T) {
+// stat that succeeds must not make a second node, which nothing would free.
+func TestAttrRefreshAfterAFailedOneMakesNoNode(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockClock := &MockClock{}
 	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
@@ -370,7 +390,7 @@ func TestAttrRefreshAfterAFailedOneLeavesNoNodeBehind(t *testing.T) {
 		assert.Equal(t, syscall.EIO, c.node.Attr(nil, &fuse.Attr{}))
 		hdfsAccessor.EXPECT().Stat("/"+c.name).Return(Attrs{Name: c.name, Mode: c.mode, Expires: expired}, nil)
 		assert.Nil(t, c.node.Attr(nil, &fuse.Attr{}))
-		assert.Nil(t, root.getChildInode("test", c.name), "no replacement node is kept")
+		assert.True(t, root.hasChild(c.name, c.node), "the node the kernel holds is back under its name, and no other")
 	}
 	assert.True(t, file.is(nodeReferenced))
 	assert.True(t, dir.is(nodeReferenced))
