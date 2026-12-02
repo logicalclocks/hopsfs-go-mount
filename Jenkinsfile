@@ -25,8 +25,8 @@ b7250caac50837e8b4e79bede7964f255c035250: one exact commit (full hash), which mu
         string(name: 'PR_NUMBER', defaultValue: '', description: '''Optional. Only a label on the build: the pull request the run is for. Example: 171. Leave empty when building by hand.''')
     }
     environment {
-        STANDALONE_REPO = 'https://github.com/smkniazi/hopsfs-standalone.git'
-        STANDALONE_BRANCH = 'HOPSFS-473'
+        STANDALONE_REPO = 'https://github.com/logicalclocks/hopsfs-standalone.git'
+        STANDALONE_BRANCH = 'main'
         STANDALONE_DIR = "${WORKSPACE}@hopsfs-standalone"
         // The mount builds against client master through a go.work (ci/tests.sh)
         // until go.mod pins a client release with the APIs it calls.
