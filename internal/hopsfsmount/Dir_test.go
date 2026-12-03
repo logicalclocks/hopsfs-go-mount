@@ -55,6 +55,189 @@ func TestAttributeCaching(t *testing.T) {
 	assert.Equal(t, dir, dir1)
 }
 
+// Attributes from a listing stay valid for cacheListingAttrsSecs, counted from
+// the end of the listing, for files and directories alike.
+func TestListingAttrsLastListingTTL(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	root, _ := fs.Root()
+	// The accessor stamps every entry with the stat expiry, and this listing takes 10 s.
+	hdfsAccessor.EXPECT().ReadDir("/").DoAndReturn(func(string) ([]Attrs, error) {
+		statExpiry := mockClock.Now().Add(CacheAttrsTimeDuration)
+		mockClock.NotifyTimeElapsed(10 * time.Second)
+		return []Attrs{
+			{Name: "dir1", Mode: os.ModeDir | 0755, Expires: statExpiry},
+			{Name: "file1", Mode: 0644, Size: 1, Expires: statExpiry},
+		}, nil
+	})
+	_, err := root.(*DirINode).ReadDirAll(nil)
+	assert.Nil(t, err)
+	dir, err := root.(*DirINode).Lookup(nil, "dir1")
+	assert.Nil(t, err)
+	file, err := root.(*DirINode).Lookup(nil, "file1")
+	assert.Nil(t, err)
+
+	// Within the window both are served from the listing: the mock fails the test on any Stat.
+	mockClock.NotifyTimeElapsed(CacheListingAttrsDuration - time.Second)
+	var attr fuse.Attr
+	assert.Nil(t, dir.Attr(nil, &attr))
+	assert.Equal(t, os.ModeDir|0755, attr.Mode)
+	assert.Nil(t, file.Attr(nil, &attr))
+	assert.Equal(t, uint64(1), attr.Size)
+
+	hdfsAccessor.EXPECT().Stat("/dir1").Return(Attrs{Name: "dir1", Mode: os.ModeDir | 0700}, nil)
+	hdfsAccessor.EXPECT().Stat("/file1").Return(Attrs{Name: "file1", Mode: 0644, Size: 2}, nil)
+	mockClock.NotifyTimeElapsed(2 * time.Second)
+	assert.Nil(t, dir.Attr(nil, &attr))
+	assert.Equal(t, os.ModeDir|0700, attr.Mode)
+	assert.Nil(t, file.Attr(nil, &attr))
+	assert.Equal(t, uint64(2), attr.Size)
+}
+
+// Attributes a stat brings keep cacheAttrsTimeSecs, also for a node a listing created.
+func TestStatAttrsKeepStatTTL(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	root, _ := fs.Root()
+	hdfsAccessor.EXPECT().ReadDir("/").Return([]Attrs{{Name: "file1", Mode: 0644, Size: 1}}, nil)
+	_, err := root.(*DirINode).ReadDirAll(nil)
+	assert.Nil(t, err)
+	file, err := root.(*DirINode).Lookup(nil, "file1")
+	assert.Nil(t, err)
+
+	mockClock.NotifyTimeElapsed(CacheListingAttrsDuration + time.Second)
+	hdfsAccessor.EXPECT().Stat("/file1").Return(Attrs{Name: "file1", Mode: 0644, Size: 2, Expires: mockClock.Now().Add(CacheAttrsTimeDuration)}, nil)
+	var attr fuse.Attr
+	assert.Nil(t, file.Attr(nil, &attr))
+	assert.Equal(t, uint64(2), attr.Size)
+
+	mockClock.NotifyTimeElapsed(CacheAttrsTimeDuration - time.Second)
+	assert.Nil(t, file.Attr(nil, &attr))
+	assert.Equal(t, uint64(2), attr.Size)
+
+	hdfsAccessor.EXPECT().Stat("/file1").Return(Attrs{Name: "file1", Mode: 0644, Size: 3}, nil)
+	mockClock.NotifyTimeElapsed(2 * time.Second)
+	assert.Nil(t, file.Attr(nil, &attr))
+	assert.Equal(t, uint64(3), attr.Size)
+}
+
+// A node a listing made lives as long as the listing's attributes, so a
+// lookup late in an ls -l of a large directory still finds it.
+func TestListedNodeLivesForTheListingWindow(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	mockClock := &MockClock{}
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+	rootNode, _ := fs.Root()
+	root := rootNode.(*DirINode)
+	statExpiry := mockClock.Now().Add(CacheAttrsTimeDuration)
+	hdfsAccessor.EXPECT().ReadDir("/").Return([]Attrs{
+		{Name: "a", Mode: 0644, Expires: statExpiry},
+		{Name: "b", Mode: 0644, Expires: statExpiry},
+	}, nil)
+	_, err := root.ReadDirAll(nil)
+	assert.Nil(t, err)
+
+	// Past cacheAttrsTimeSecs the worker keeps both: the mock fails the test on any Stat.
+	mockClock.NotifyTimeElapsed(CacheAttrsTimeDuration + time.Second)
+	fs.tracker.pass(mockClock.Now())
+	node, err := root.Lookup(nil, "a")
+	assert.Nil(t, err)
+	assert.True(t, node.(*FileINode).Register())
+
+	// Past the listing's window it drops the one the kernel never looked up.
+	mockClock.NotifyTimeElapsed(CacheListingAttrsDuration)
+	fs.tracker.pass(mockClock.Now())
+	assert.Equal(t, node, root.getChildInode("test", "a"))
+	assert.Nil(t, root.getChildInode("test", "b"))
+}
+
+// A change of a directory's entries through the mount changes the directory's
+// mtime on the backend, so its next Attr stats it again, inside the listing
+// window its attributes came with too. A rename changes both directories; the
+// mock fails the test on a Stat of a directory that did not change.
+func TestDirectoryChangedThroughTheMountIsStatAgain(t *testing.T) {
+	ops := []struct {
+		name    string
+		changed map[string]bool
+		do      func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode)
+	}{
+		{"mkdir", map[string]bool{"src": true}, func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode) {
+			hdfsAccessor.EXPECT().MkdirWithGroup("/src/d", gomock.Any(), gomock.Any()).Return(nil)
+			_, err := src.Mkdir(nil, &fuse.MkdirRequest{Name: "d", Mode: os.ModeDir | 0755})
+			assert.Nil(t, err)
+		}},
+		{"create", map[string]bool{"src": true}, func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode) {
+			hdfswriter := NewMockHdfsWriter(ctrl)
+			hdfswriter.EXPECT().Close().Return(nil)
+			hdfsAccessor.EXPECT().CreateFileWithGroup("/src/f", gomock.Any(), false, gomock.Any()).Return(hdfswriter, nil)
+			hdfsAccessor.EXPECT().Stat("/src/f").Return(Attrs{Name: "f", Mode: 0644}, nil)
+			_, handle, err := src.Create(nil, &fuse.CreateRequest{Name: "f",
+				Flags: fuse.OpenReadWrite | fuse.OpenCreate, Mode: 0644}, &fuse.CreateResponse{})
+			assert.Nil(t, err)
+			assert.Nil(t, handle.(*FileHandle).Release(nil, &fuse.ReleaseRequest{}))
+		}},
+		{"remove", map[string]bool{"src": true}, func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode) {
+			hdfsAccessor.EXPECT().Remove("/src/f").Return(nil)
+			assert.Nil(t, src.Remove(nil, &fuse.RemoveRequest{Name: "f"}))
+		}},
+		{"rename within", map[string]bool{"src": true}, func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode) {
+			hdfsAccessor.EXPECT().Rename2("/src/a", "/src/b", gomock.Any()).Return(nil)
+			assert.Nil(t, src.Rename(nil, &fuse.RenameRequest{OldName: "a", NewName: "b"}, src))
+		}},
+		{"rename across", map[string]bool{"src": true, "dst": true}, func(t *testing.T, ctrl *gomock.Controller, hdfsAccessor *MockHdfsAccessor, src, dst *DirINode) {
+			hdfsAccessor.EXPECT().Rename2("/src/a", "/dst/a", gomock.Any()).Return(nil)
+			assert.Nil(t, src.Rename(nil, &fuse.RenameRequest{OldName: "a", NewName: "a"}, dst))
+		}},
+	}
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mockClock := &MockClock{}
+			hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+			hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+			fs, _ := NewFileSystem([]HdfsAccessor{hdfsAccessor}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(mockClock), mockClock)
+			rootNode, _ := fs.Root()
+			root := rootNode.(*DirINode)
+			listedMtime := time.Unix(1000, 0)
+			hdfsAccessor.EXPECT().ReadDir("/").Return([]Attrs{
+				{Name: "src", Mode: os.ModeDir | 0755, Mtime: listedMtime},
+				{Name: "dst", Mode: os.ModeDir | 0755, Mtime: listedMtime},
+			}, nil)
+			_, err := root.ReadDirAll(nil)
+			assert.Nil(t, err)
+			srcNode, err := root.Lookup(nil, "src")
+			assert.Nil(t, err)
+			dstNode, err := root.Lookup(nil, "dst")
+			assert.Nil(t, err)
+			src, dst := srcNode.(*DirINode), dstNode.(*DirINode)
+
+			op.do(t, mockCtrl, hdfsAccessor, src, dst)
+
+			// Past cacheAttrsTimeSecs, inside the listing's window.
+			mockClock.NotifyTimeElapsed(CacheAttrsTimeDuration + time.Second)
+			changedMtime := time.Unix(2000, 0)
+			for name, dir := range map[string]*DirINode{"src": src, "dst": dst} {
+				want := listedMtime
+				if op.changed[name] {
+					want = changedMtime
+					hdfsAccessor.EXPECT().Stat("/"+name).Return(Attrs{Name: name, Mode: os.ModeDir | 0755, Mtime: changedMtime}, nil)
+				}
+				var a fuse.Attr
+				assert.Nil(t, dir.Attr(nil, &a))
+				assert.Equal(t, want, a.Mtime, name)
+			}
+		})
+	}
+}
+
 // Testing whether '-allowedPrefixes' path filtering works for ReadDir
 func TestReadDirWithFiltering(t *testing.T) {
 	mockCtrl := gomock.NewController(t)

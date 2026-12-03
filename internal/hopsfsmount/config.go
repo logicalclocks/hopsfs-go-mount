@@ -19,6 +19,7 @@ import (
 )
 
 var CacheAttrsTimeDuration = 5 * time.Second
+var CacheListingAttrsDuration = 60 * time.Second
 var StagingDir string = "/tmp"
 var MntSrcDir string = "/"
 var LogFile string = ""
@@ -42,6 +43,7 @@ var HopfsProjectDatasetGroupRegex = regexp.MustCompile(`/*Projects/(?P<projectNa
 var EnablePageCache = false
 var EnableDefaultPermissions = true
 var CacheAttrsTimeSecs = 5
+var CacheListingAttrsSecs = 60
 var FallBackUser = "root"
 var FallBackGroup = "root"
 var VirtualDirectoriesSpec string = ""
@@ -93,6 +95,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.BoolVar(&EnablePageCache, "enablePageCache", false, "Enable Linux Page Cache")
 	flag.BoolVar(&EnableDefaultPermissions, "enableDefaultPermissions", true, "Enable FUSE default_permissions option. If disabled, permissions are not checked by kernel and only checked on server side")
 	flag.IntVar(&CacheAttrsTimeSecs, "cacheAttrsTimeSecs", 5, "Cache INodes' Attrs. Set to 0 to disable caching INode attrs.")
+	flag.IntVar(&CacheListingAttrsSecs, "cacheListingAttrsSecs", 60, "Seconds the attributes from a directory listing stay cached, counted from the end of the listing. Attributes from a stat keep cacheAttrsTimeSecs. The value of cacheAttrsTimeSecs gives the behaviour before this flag; 0 keeps none, so each entry's first stat after a listing goes to the namenode. Not given, it is 0 when cacheAttrsTimeSecs is 0.")
 	flag.StringVar(&FallBackUser, "fallBackUser", "root", "Local user name if the DFS user is not found on the local file system")
 	flag.StringVar(&FallBackGroup, "fallBackGroup", "root", "Local group name if the DFS group is not found on the local file system.")
 	flag.StringVar(&UserUmask, "umask", "", "Umask for the file system. Must be a 4 digit octal number.")
@@ -104,7 +107,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.DurationVar(&StagingCacheStatsReportingInterval, "stagingCacheStatsReportingInterval", 0, "Interval for cache hit ratio reporting (0 to disable, e.g., 1m for every minute)")
 	flag.IntVar(&MaxReadaheadBytes, "maxReadaheadBytes", 64*1024, "Largest kernel readahead, in bytes, the mount accepts (1-8388608). The kernel uses the lower of this and the mount's read_ahead_kb, so a readahead above the kernel default must also be written to /sys/class/bdi/<major>:<minor>/read_ahead_kb before the mount is served")
 
-	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 400000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheAttrsTimeSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up")
+	flag.IntVar(&MaxUnreferencedNodes, "maxUnreferencedNodes", 400000, "Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheListingAttrsSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up")
 	flag.IntVar(&EvictNodesMemoryPercent, "evictNodesMemoryPercent", 60, "When the live Go heap is above this percentage of the Go memory limit, the kernel is asked to forget closed files, oldest first. Directories are never evicted")
 	flag.IntVar(&RefuseNodesMemoryPercent, "refuseNodesMemoryPercent", 90, "When the live Go heap is above this percentage of the Go memory limit, lookups of entries the mount does not hold, listings, create and mkdir fail with ENOMEM, until the heap is back below evictNodesMemoryPercent. 100 turns this off")
 
@@ -133,6 +136,14 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 		log.Fatalf("Invalid config. cacheAttrsTimeSecs can not be negative ")
 	} else {
 		CacheAttrsTimeDuration = time.Second * time.Duration(CacheAttrsTimeSecs)
+	}
+
+	listingGiven := false
+	flag.Visit(func(f *flag.Flag) { listingGiven = listingGiven || f.Name == "cacheListingAttrsSecs" })
+	if d, err := listingAttrsDuration(CacheListingAttrsSecs, listingGiven, CacheAttrsTimeSecs); err != nil {
+		log.Fatalf("Invalid config. %v", err)
+	} else {
+		CacheListingAttrsDuration = d
 	}
 
 	if ExtraConnectors < 0 {
@@ -336,6 +347,19 @@ func ValidateUmask(umask string) (os.FileMode, error) {
 	}
 	Umask = os.FileMode(value)
 	return Umask, nil
+}
+
+// listingAttrsDuration is how long attributes from a listing stay cached. A
+// stat window of 0 turns that off too unless secs was given: before listings
+// had a window of their own, -cacheAttrsTimeSecs 0 turned all caching off.
+func listingAttrsDuration(secs int, given bool, statSecs int) (time.Duration, error) {
+	if secs < 0 {
+		return 0, errors.New("cacheListingAttrsSecs can not be negative")
+	}
+	if statSecs == 0 && !given {
+		secs = 0
+	}
+	return time.Second * time.Duration(secs), nil
 }
 
 func isNumeric(s string) bool {

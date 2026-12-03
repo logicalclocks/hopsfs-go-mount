@@ -8,6 +8,7 @@ import (
 	"github.com/colinmarc/hdfs/v2"
 	"os"
 	"path"
+	"sync/atomic"
 	"syscall"
 
 	"bazil.org/fuse"
@@ -19,6 +20,11 @@ import (
 // DirINode represents a real backend-backed directory node.
 type DirINode struct {
 	baseDirNode
+	// Set when an entry is made, removed or renamed through the mount, which
+	// changes the directory's mtime on the backend: the next Attr stats it
+	// again, however long its cached attributes were to last. Atomic, since a
+	// rename into this directory holds the source directory's lock only.
+	entriesChanged atomic.Bool
 }
 
 // Verify that *DirINode implements necesary FUSE interfaces
@@ -56,7 +62,7 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	if dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
+	if dir.entriesChanged.Swap(false) || dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
 		var err error
 		if dir.Parent == nil {
 			err = dir.refreshRootAttrs()
@@ -133,6 +139,10 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 		logger.Warn("Failed to list DFS directory", logger.Fields{Operation: ReadDir, Path: absolutePath, Error: err})
 		return nil, err
 	}
+	// Counted from the end of the listing, so the stats that follow it (ls -l,
+	// du) find every entry's attributes valid however long the listing took.
+	// A node the listing makes and the kernel never looks up is dropped then.
+	listingExpires := dir.FileSystem.Clock.Now().Add(CacheListingAttrsDuration)
 
 	entries := make([]fuse.Dirent, 0, len(allAttrs))
 	for _, a := range allAttrs {
@@ -142,6 +152,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 				Name:  a.Name,
 				Type:  a.FuseNodeType(),
 			})
+			a.Expires = listingExpires
 			dir.addOrUpdateChild(dir, a.Name, a, true)
 		}
 	}
@@ -192,6 +203,7 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 		return nil, err
 	}
 	logger.Debug("mkdir successful with group", logger.Fields{Operation: Mkdir, Path: targetPath, Group: groupName})
+	dir.entriesChanged.Store(true)
 
 	dir.removeNegativeCacheEntry(req.Name)
 	newInode := dir.addOrUpdateChildInodeAttrs(Mkdir, req.Name,
@@ -275,6 +287,7 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 		dir.discardChild(req.Name, file)
 		return nil, nil, err
 	}
+	dir.entriesChanged.Store(true)
 	// Note: handle is already added to activeHandles inside NewFileHandle
 	// File created with groupname parameter - no chown needed
 	logger.Debug("File created with group", logger.Fields{
@@ -300,6 +313,7 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == nil {
+		dir.entriesChanged.Store(true)
 		dir.removeChildInode(Remove, req.Name)
 		dir.addNegativeCacheEntry(req.Name)
 		if StagingCache != nil {
@@ -442,6 +456,8 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err
 	}
+	srcParent.entriesChanged.Store(true)
+	dstDir.entriesChanged.Store(true)
 
 	if StagingCache != nil {
 		StagingCache.Rename(oldPath, newPath)
