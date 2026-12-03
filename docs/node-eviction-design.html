@@ -127,7 +127,7 @@ pre .c { color: var(--muted); }
       <li><strong>Sections 14 and 15:</strong> the settings and known limits, and a guide for the reviewer.</li>
     </ul>
     <p class="note">The design changed once during testing. Its first version freed whole directories under memory pressure. A cluster test showed what that does to a program standing in such a directory (section 9), and it was replaced: the mount now frees files only, and refuses new work with "cannot allocate memory" when that is not enough.</p>
-    <p class="note">Changed since (HOPSFS-460): a node made by a listing now lives for <code>-cacheListingAttrsSecs</code> (60 s by default), counted from the end of the listing, instead of <code>-cacheAttrsTimeSecs</code> (5 s). Where this page says a listed node lives 5 seconds, it describes commit <code>74a5128</code>.</p>
+    <p class="note">Changed since (HOPSFS-460): a node made by a listing now lives for <code>-cacheListingAttrsSecs</code> (60 s by default), counted from the end of the listing, instead of <code>-cacheAttrsTimeSecs</code> (5 s). With <code>-cacheAttrsTimeSecs 0</code> and <code>-cacheListingAttrsSecs</code> not given it is 0. Where this page says a listed node lives 5 seconds, it describes commit <code>74a5128</code>.</p>
   </section>
 </header>
 

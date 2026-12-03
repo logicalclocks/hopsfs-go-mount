@@ -95,7 +95,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.BoolVar(&EnablePageCache, "enablePageCache", false, "Enable Linux Page Cache")
 	flag.BoolVar(&EnableDefaultPermissions, "enableDefaultPermissions", true, "Enable FUSE default_permissions option. If disabled, permissions are not checked by kernel and only checked on server side")
 	flag.IntVar(&CacheAttrsTimeSecs, "cacheAttrsTimeSecs", 5, "Cache INodes' Attrs. Set to 0 to disable caching INode attrs.")
-	flag.IntVar(&CacheListingAttrsSecs, "cacheListingAttrsSecs", 60, "Seconds the attributes from a directory listing stay cached, counted from the end of the listing. Attributes from a stat keep cacheAttrsTimeSecs. The value of cacheAttrsTimeSecs gives the behaviour before this flag; 0 keeps none, so each entry's first stat after a listing goes to the namenode.")
+	flag.IntVar(&CacheListingAttrsSecs, "cacheListingAttrsSecs", 60, "Seconds the attributes from a directory listing stay cached, counted from the end of the listing. Attributes from a stat keep cacheAttrsTimeSecs. The value of cacheAttrsTimeSecs gives the behaviour before this flag; 0 keeps none, so each entry's first stat after a listing goes to the namenode. Not given, it is 0 when cacheAttrsTimeSecs is 0.")
 	flag.StringVar(&FallBackUser, "fallBackUser", "root", "Local user name if the DFS user is not found on the local file system")
 	flag.StringVar(&FallBackGroup, "fallBackGroup", "root", "Local group name if the DFS group is not found on the local file system.")
 	flag.StringVar(&UserUmask, "umask", "", "Umask for the file system. Must be a 4 digit octal number.")
@@ -138,7 +138,9 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 		CacheAttrsTimeDuration = time.Second * time.Duration(CacheAttrsTimeSecs)
 	}
 
-	if d, err := listingAttrsDuration(CacheListingAttrsSecs); err != nil {
+	listingGiven := false
+	flag.Visit(func(f *flag.Flag) { listingGiven = listingGiven || f.Name == "cacheListingAttrsSecs" })
+	if d, err := listingAttrsDuration(CacheListingAttrsSecs, listingGiven, CacheAttrsTimeSecs); err != nil {
 		log.Fatalf("Invalid config. %v", err)
 	} else {
 		CacheListingAttrsDuration = d
@@ -347,9 +349,15 @@ func ValidateUmask(umask string) (os.FileMode, error) {
 	return Umask, nil
 }
 
-func listingAttrsDuration(secs int) (time.Duration, error) {
+// listingAttrsDuration is how long attributes from a listing stay cached. A
+// stat window of 0 turns that off too unless secs was given: before listings
+// had a window of their own, -cacheAttrsTimeSecs 0 turned all caching off.
+func listingAttrsDuration(secs int, given bool, statSecs int) (time.Duration, error) {
 	if secs < 0 {
 		return 0, errors.New("cacheListingAttrsSecs can not be negative")
+	}
+	if statSecs == 0 && !given {
+		secs = 0
 	}
 	return time.Second * time.Duration(secs), nil
 }
