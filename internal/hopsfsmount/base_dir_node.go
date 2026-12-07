@@ -84,14 +84,17 @@ func (dir *baseDirNode) removeChildInode(operation, name string) {
 }
 
 // removeChildIfSame removes name only while it still maps to node, so a node
-// created under the same name since then is left alone.
-func (dir *baseDirNode) removeChildIfSame(name string, node fs.Node) {
+// created under the same name since then is left alone. It reports whether it
+// removed node.
+func (dir *baseDirNode) removeChildIfSame(name string, node fs.Node) bool {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
 	if dir.children[name] == node {
 		dir.deleteChildLocked(name)
+		return true
 	}
+	return false
 }
 
 func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
@@ -238,10 +241,16 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 // refreshAttrsFromParent stats the backend for the node self, whose cached
 // attributes and parent are cache, for an Attr request. It makes no node and
 // puts none in the children map: Attr runs without the parent's lock, beside
-// a remove or rename of the name. A failed stat drops the name's entry, as in
-// a lookup. When the path has become a directory where self is a file, or the
-// reverse, self is taken out of the map so that the next lookup makes the
-// right node.
+// a remove or rename of the name. A failed stat takes self out of the map,
+// leaving a node made under the name since, and records nothing as absent:
+// only a lookup, which holds the directory's lock, does. When the path has
+// become a directory where self is a file, or the reverse, self is taken out
+// of the map so that the next lookup makes the right node.
+//
+// The stat runs beside renames, so its answer can be about a path that a
+// rename of self or of a directory above it is changing. Writing neither the
+// name nor an absent entry keeps the cost of such an answer to that one
+// request's error, or attributes that expire with the cache.
 func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) error {
 	name, parent := cache.nameAndParent()
 	dir := baseOf(parent)
@@ -253,9 +262,12 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 	a, err := dir.FileSystem.getDFSConnector().Stat(backendPath)
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: backendPath, Error: err})
-		dir.removeChildInode(operation, name)
-		if err == syscall.ENOENT {
-			dir.addNegativeCacheEntry(name)
+		// A rename of self can have filed another node under name since,
+		// which this answer is not about.
+		if dir.removeChildIfSame(name, self) {
+			if tn := trackedOf(self); tn != nil {
+				dir.FileSystem.tracker.retire(tn)
+			}
 		}
 		return err
 	}
@@ -264,7 +276,12 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 	}
 	// The name exists, whatever an earlier failed stat recorded.
 	dir.removeNegativeCacheEntry(name)
-	cache.setAttrs(a)
+	// a.Name is only the last element of backendPath, which a rename may have
+	// changed since: the node keeps the name it has.
+	cache.updateAttrs(func(attrs *Attrs) {
+		a.Name = attrs.Name
+		*attrs = a
+	})
 	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: a.Size,
 		IsDir: a.Mode.IsDir(), IsRegular: a.Mode.IsRegular()})
 	return nil
