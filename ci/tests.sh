@@ -28,4 +28,4 @@ export HADOOP_USER_NAME=root
 mapfile -t packages < <(go list ./... | grep -v cmd)
 # The outer timeout ends a run whose go test hangs past its own timeout in a
 # FUSE request it serves itself.
-timeout -k 2m 50m go test -count=1 -p 1 -v -timeout 45m "${packages[@]}"
+timeout -k 2m 50m go test -count=1 -p 1 -v -race -timeout 45m "${packages[@]}"
