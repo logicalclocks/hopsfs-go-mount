@@ -1,9 +1,11 @@
 // PR tests of hopsfs-go-mount, FUSE included, against a real HopsFS: RonDB,
 // the HopsFS schema and hopsfs-standalone, brought up by hopsfs-standalone's
-// ci/hopsfs-ci.sh on the agent hops-enterprise's test pipeline uses. GitHub
-// starts this job through hopsfs-standalone's ci/jenkins-run.sh from
-// .github/workflows/tests.yml and shows its result on the PR; the job and the
-// runner are set up as hopsfs-standalone's ci/RUNNER.md describes.
+// ci/hopsfs-ci.sh on the agent hops-enterprise's test pipeline uses. The suite
+// runs twice: with the blocks on the DataNode's disk, then in S3 (MinIO) with
+// async upload, followed by a check that the blocks really took the async
+// path. GitHub starts this job through hopsfs-standalone's ci/jenkins-run.sh
+// from .github/workflows/tests.yml and shows its result on the PR; the job and
+// the runner are set up as hopsfs-standalone's ci/RUNNER.md describes.
 pipeline {
     agent {
         node {
@@ -77,9 +79,29 @@ b7250caac50837e8b4e79bede7964f255c035250: one exact commit (full hash), which mu
                 sh '"$HOPSFS_CI" start'
             }
         }
-        stage('test') {
+        stage('test on DataNode disks') {
+            steps {
+                // A failure here still lets the S3 run report; an abort or
+                // timeout still ends the build.
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE', catchInterruptions: false) {
+                    sh '"$HOPSFS_CI" test --fuse golang:1.26-bookworm ci/tests.sh'
+                }
+            }
+        }
+        stage('start hopsfs on S3, async upload') {
+            steps {
+                sh '"$HOPSFS_CI" stop'
+                sh '"$HOPSFS_CI" start --s3'
+            }
+        }
+        stage('test on S3, async upload') {
             steps {
                 sh '"$HOPSFS_CI" test --fuse golang:1.26-bookworm ci/tests.sh'
+            }
+        }
+        stage('check S3 uploads') {
+            steps {
+                sh '"$HOPSFS_CI" check-s3'
             }
         }
     }
