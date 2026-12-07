@@ -17,8 +17,7 @@ import (
 // baseDirNode encapsulates the common cached directory state shared by real and virtual directories.
 type baseDirNode struct {
 	FileSystem    *FileSystem          // Pointer to the owning filesystem
-	Attrs         Attrs                // Cached attributes of the directory, TODO: add TTL
-	Parent        Pather               // Pointer to the parent directory (allows computing fully-qualified paths on demand)
+	attrCache                          // Cached attributes and parent directory
 	children      map[string]fs.Node   // Cached directory entries
 	negativeCache map[string]time.Time // Caches "not found" results: name -> expiry time
 	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache
@@ -34,8 +33,7 @@ func newDirINode(fileSystem *FileSystem, parent Pather, attrs Attrs) *DirINode {
 	dir := &DirINode{
 		baseDirNode: baseDirNode{
 			FileSystem: fileSystem,
-			Parent:     parent,
-			Attrs:      attrs,
+			attrCache:  attrCache{attr: attrs, parentPather: parent},
 		},
 	}
 	dir.trackedNode.init(dir, parent, attrs.Name)
@@ -43,7 +41,7 @@ func newDirINode(fileSystem *FileSystem, parent Pather, attrs Attrs) *DirINode {
 }
 
 func newFileINode(fileSystem *FileSystem, parent Pather, attrs Attrs) *FileINode {
-	file := &FileINode{FileSystem: fileSystem, Parent: parent, Attrs: attrs}
+	file := &FileINode{FileSystem: fileSystem, attrCache: attrCache{attr: attrs, parentPather: parent}}
 	file.trackedNode.init(file, parent, attrs.Name)
 	return file
 }
@@ -104,7 +102,8 @@ func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 }
 
 // addOrUpdateChild returns the node cached under name with attrs applied,
-// creating it with parent as its Parent when there is none of the right type.
+// creating it, with parent as its parent directory, when there is none of the
+// right type.
 //
 // listed marks a call from a directory listing, whose entries the kernel has
 // not asked for. A node it creates is unreferenced, and when the mount already
@@ -119,12 +118,12 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 		switch n := node.(type) {
 		case *DirINode:
 			if isDir && !n.is(nodeDead) {
-				n.Attrs = attrs
+				n.setAttrs(attrs)
 				return node
 			}
 		case *FileINode:
 			if !isDir && !n.is(nodeDead) {
-				n.Attrs = attrs
+				n.setAttrs(attrs)
 				return node
 			}
 		}
@@ -236,13 +235,15 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 	dir.childrenMutex.Unlock()
 }
 
-// refreshAttrsFromParent stats the backend for the node self, the child name
-// of parent, for an Attr request. It makes no node and puts none in the
-// children map: Attr runs without the parent's lock, beside a remove or
-// rename of the name. A failed stat drops the name's entry, as in a lookup.
-// When the path has become a directory where self is a file, or the reverse,
-// self is taken out of the map so that the next lookup makes the right node.
-func refreshAttrsFromParent(parent Pather, self fs.Node, operation, name string, attrs *Attrs) error {
+// refreshAttrsFromParent stats the backend for the node self, whose cached
+// attributes and parent are cache, for an Attr request. It makes no node and
+// puts none in the children map: Attr runs without the parent's lock, beside
+// a remove or rename of the name. A failed stat drops the name's entry, as in
+// a lookup. When the path has become a directory where self is a file, or the
+// reverse, self is taken out of the map so that the next lookup makes the
+// right node.
+func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) error {
+	name, parent := cache.nameAndParent()
 	dir := baseOf(parent)
 	if dir == nil {
 		return syscall.ENOENT
@@ -258,14 +259,14 @@ func refreshAttrsFromParent(parent Pather, self fs.Node, operation, name string,
 		}
 		return err
 	}
-	if a.Mode.IsDir() != attrs.Mode.IsDir() {
+	if a.Mode.IsDir() != cache.attrs().Mode.IsDir() {
 		dir.removeChildIfSame(name, self)
 	}
 	// The name exists, whatever an earlier failed stat recorded.
 	dir.removeNegativeCacheEntry(name)
-	*attrs = a
-	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: attrs.Size,
-		IsDir: attrs.Mode.IsDir(), IsRegular: attrs.Mode.IsRegular()})
+	cache.setAttrs(a)
+	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: a.Size,
+		IsDir: a.Mode.IsDir(), IsRegular: a.Mode.IsRegular()})
 	return nil
 }
 
@@ -288,11 +289,11 @@ func syntheticInode(key string) uint64 {
 func nodeAttrs(node fs.Node) (Attrs, bool) {
 	switch n := node.(type) {
 	case *DirINode:
-		return n.Attrs, true
+		return n.attrs(), true
 	case *VirtualDirINode:
-		return n.Attrs, true
+		return n.attrs(), true
 	case *FileINode:
-		return n.Attrs, true
+		return n.attrs(), true
 	default:
 		return Attrs{}, false
 	}

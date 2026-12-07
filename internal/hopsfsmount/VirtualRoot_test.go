@@ -59,8 +59,8 @@ func TestVirtualRootMergesConfiguredPaths(t *testing.T) {
 
 	sharedRoot, err := root.(*DirINode).Lookup(nil, "virtual-share")
 	assert.Nil(t, err)
-	assert.Equal(t, uint32(111), sharedRoot.(*VirtualDirINode).Attrs.Uid)
-	assert.Equal(t, uint32(222), sharedRoot.(*VirtualDirINode).Attrs.Gid)
+	assert.Equal(t, uint32(111), sharedRoot.(*VirtualDirINode).attrs().Uid)
+	assert.Equal(t, uint32(222), sharedRoot.(*VirtualDirINode).attrs().Gid)
 
 	sharedDirents, err := sharedRoot.(*VirtualDirINode).ReadDirAll(nil)
 	assert.Nil(t, err)
@@ -68,8 +68,8 @@ func TestVirtualRootMergesConfiguredPaths(t *testing.T) {
 
 	sharedProject, err := sharedRoot.(*VirtualDirINode).Lookup(nil, "other-project")
 	assert.Nil(t, err)
-	assert.Equal(t, uint32(555), sharedProject.(*VirtualDirINode).Attrs.Uid)
-	assert.Equal(t, uint32(666), sharedProject.(*VirtualDirINode).Attrs.Gid)
+	assert.Equal(t, uint32(555), sharedProject.(*VirtualDirINode).attrs().Uid)
+	assert.Equal(t, uint32(666), sharedProject.(*VirtualDirINode).attrs().Gid)
 
 	hdfsAccessor.EXPECT().Stat("/Projects/other-project/shared-a").Return(Attrs{Name: "shared-a", Mode: os.ModeDir}, nil).AnyTimes()
 	sharedDataset, err := sharedProject.(*VirtualDirINode).Lookup(nil, "shared-a")
@@ -300,8 +300,8 @@ func TestVirtualRootCollisionPrefersBackendEntry(t *testing.T) {
 	node, err := root.(*DirINode).Lookup(nil, "shared-datasets")
 	assert.Nil(t, err)
 	collision := node.(*DirINode)
-	assert.Equal(t, uint32(333), collision.Attrs.Uid)
-	assert.Equal(t, uint32(444), collision.Attrs.Gid)
+	assert.Equal(t, uint32(333), collision.attrs().Uid)
+	assert.Equal(t, uint32(444), collision.attrs().Gid)
 }
 
 func TestVirtualDirectoryMetadataIsCached(t *testing.T) {

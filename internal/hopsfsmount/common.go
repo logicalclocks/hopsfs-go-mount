@@ -14,8 +14,8 @@ import (
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/ugcache"
 )
 
-func ChmodOp(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
-	if attrs.Mode == req.Mode {
+func ChmodOp(cache *attrCache, fileSystem *FileSystem, path string, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	if cache.attrs().Mode == req.Mode {
 		logger.Debug(fmt.Sprintf("Skipping chmod, mode already %v", req.Mode), logger.Fields{Operation: Chmod, Path: path})
 		return nil
 	}
@@ -24,16 +24,17 @@ func ChmodOp(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse.Setatt
 	if err != nil {
 		return err
 	} else {
-		attrs.Mode = req.Mode
+		cache.updateAttrs(func(attrs *Attrs) { attrs.Mode = req.Mode })
 		resp.Attr.Mode = req.Mode
 		return nil
 	}
 }
 
-func SetAttrChownOp(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+func SetAttrChownOp(cache *attrCache, fileSystem *FileSystem, path string, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 
-	var userName = attrs.DFSUserName
-	var groupName = attrs.DFSGroupName
+	cached := cache.attrs()
+	var userName = cached.DFSUserName
+	var groupName = cached.DFSGroupName
 	var err error
 
 	if req.Valid.Uid() {
@@ -55,7 +56,7 @@ func SetAttrChownOp(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse
 	}
 
 	// Skip chown if owner and group already match (avoids unnecessary backend RPC)
-	if userName == attrs.DFSUserName && groupName == attrs.DFSGroupName {
+	if userName == cached.DFSUserName && groupName == cached.DFSGroupName {
 		logger.Debug(fmt.Sprintf("Skipping chown, owner %s and group %s already match", userName, groupName),
 			logger.Fields{Operation: Chown, Path: path})
 		return nil
@@ -66,15 +67,17 @@ func SetAttrChownOp(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse
 		return err
 	}
 
-	if req.Valid.Uid() {
-		attrs.Uid = req.Uid
-		attrs.DFSUserName = userName
-	}
+	cache.updateAttrs(func(attrs *Attrs) {
+		if req.Valid.Uid() {
+			attrs.Uid = req.Uid
+			attrs.DFSUserName = userName
+		}
 
-	if req.Valid.Gid() {
-		attrs.Gid = req.Gid
-		attrs.DFSGroupName = groupName
-	}
+		if req.Valid.Gid() {
+			attrs.Gid = req.Gid
+			attrs.DFSGroupName = groupName
+		}
+	})
 	return nil
 }
 
@@ -115,7 +118,7 @@ func getGroupName(path string, gid uint32) (string, error) {
 	}
 }
 
-func UpdateTS(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+func UpdateTS(cache *attrCache, fileSystem *FileSystem, path string, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 
 	// in future if we need access time then we can update the file system client to support it
 	if req.Valid.Atime() {
@@ -123,7 +126,8 @@ func UpdateTS(attrs *Attrs, fileSystem *FileSystem, path string, req *fuse.Setat
 	}
 
 	if req.Valid.Mtime() {
-		attrs.Mtime = time.Unix(int64(req.Mtime.Second()), 0)
+		mtime := time.Unix(int64(req.Mtime.Second()), 0)
+		cache.updateAttrs(func(attrs *Attrs) { attrs.Mtime = mtime })
 	}
 
 	if req.Valid.Handle() {

@@ -24,8 +24,9 @@ import (
 // Lock weight ordering (must be followed to avoid deadlocks):
 //
 //	dataMutex       (weight 3) - serializes I/O operations (read/write/truncate/flush)
-//	fileMutex       (weight 2) - protects file metadata (Attrs) and serializes Open requests
+//	fileMutex       (weight 2) - serializes Open, Attr and metadata Setattr requests
 //	fileHandleMutex (weight 1) - protects activeHandles and fileProxy lifecycle
+//	attrMu          (weight 0) - protects the cached Attrs and parent (attrCache)
 //
 // Rule: A goroutine holding a lock can only acquire locks with LOWER weight.
 // Note: dataMutex and fileMutex are independent (never nested with each other).
@@ -33,19 +34,20 @@ import (
 // Valid lock acquisitions:
 //   - dataMutex (3) → fileHandleMutex (1)
 //   - fileMutex (2) → fileHandleMutex (1)
+//   - any lock, a directory's included → attrMu (0)
 //   - Any lock alone
 //
 // INVALID (will cause deadlock):
 //   - fileHandleMutex (1) → dataMutex (3)
 //   - fileHandleMutex (1) → fileMutex (2)
 //   - dataMutex (3) → fileMutex (2) or vice versa
+//   - attrMu (0) → any lock
 type FileINode struct {
 	FileSystem *FileSystem // pointer to the FieSystem which owns this file
-	Attrs      Attrs       // Cache of file attributes // TODO: implement TTL
-	Parent     Pather      // Pointer to the parent directory (allows computing fully-qualified paths on demand)
+	attrCache              // cached attributes and parent directory
 
 	activeHandles    []*FileHandle // list of opened file handles
-	fileMutex        sync.Mutex    // mutex for file metadata (Attrs)
+	fileMutex        sync.Mutex    // serializes Open, Attr and metadata Setattr requests
 	fileProxy        FileProxy     // file proxy. Could be LocalRWFileProxy or RemoteFileProxy
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
@@ -66,7 +68,8 @@ var _ fs.NodeRegistrar = (*FileINode)(nil)
 
 // Retuns absolute path of the file in HDFS namespace
 func (file *FileINode) AbsolutePath() string {
-	return path.Join(file.Parent.AbsolutePath(), file.Attrs.Name)
+	name, parent := file.nameAndParent()
+	return path.Join(parent.AbsolutePath(), name)
 }
 
 // Responds to the FUSE file attribute request
@@ -86,16 +89,18 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 			logger.Warn("stat failed on staging file", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), Error: err})
 			return err
 		}
-		// update the local cache (fileMutex already held)
-		file.Attrs.Size = uint64(fileInfo.Size())
-		file.Attrs.Mtime = fileInfo.ModTime()
-		return file.Attrs.ConvertAttrToFuse(a)
+		file.updateAttrs(func(attrs *Attrs) {
+			attrs.Size = uint64(fileInfo.Size())
+			attrs.Mtime = fileInfo.ModTime()
+		})
+		attrs := file.attrs()
+		return attrs.ConvertAttrToFuse(a)
 	}
 	file.unlockFileHandles()
 
 	// No local proxy - use cache or fetch from backend
-	if file.FileSystem.Clock.Now().After(file.Attrs.Expires) {
-		err := refreshAttrsFromParent(file.Parent, file, GetattrFile, file.Attrs.Name, &file.Attrs)
+	if file.FileSystem.Clock.Now().After(file.attrs().Expires) {
+		err := refreshAttrsFromParent(&file.attrCache, file, GetattrFile)
 		if err != nil {
 			if err == syscall.ENOENT {
 				// A file this mount knew has gone from the backend: the one
@@ -105,9 +110,11 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 			return err
 		}
 	} else {
-		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), FileSize: file.Attrs.Size, IsDir: file.Attrs.Mode.IsDir(), IsRegular: file.Attrs.Mode.IsRegular()})
+		cached := file.attrs()
+		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), FileSize: cached.Size, IsDir: cached.Mode.IsDir(), IsRegular: cached.Mode.IsRegular()})
 	}
-	return file.Attrs.ConvertAttrToFuse(a)
+	attrs := file.attrs()
+	return attrs.ConvertAttrToFuse(a)
 }
 
 // Responds to the FUSE file open request (creates new file handle)
@@ -116,10 +123,10 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 	file.lockFile()
 	defer file.unlockFile()
 
-	logger.Debug("Opening file", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.Attrs.Size})
+	logger.Debug("Opening file", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.attrs().Size})
 	handle, err := file.NewFileHandle(true, req.Flags)
 	if err != nil {
-		logger.Error("Opening file failed", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.Attrs.Size, Error: err})
+		logger.Error("Opening file failed", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.attrs().Size, Error: err})
 		return nil, err
 	}
 
@@ -168,7 +175,7 @@ func (file *FileINode) closeStaging() {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
-				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.Attrs.Mtime)
+				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.attrs().Mtime)
 				cached = true
 			}
 		}
@@ -268,7 +275,8 @@ func (file *FileINode) flushAttempt(operation string) error {
 		}
 
 		var createErr error
-		w, createErr = file.FileSystem.getDFSConnector().CreateFileWithGroup(file.AbsolutePath(), file.Attrs.Mode, true, file.Attrs.DFSGroupName)
+		cached := file.attrs()
+		w, createErr = file.FileSystem.getDFSConnector().CreateFileWithGroup(file.AbsolutePath(), cached.Mode, true, cached.DFSGroupName)
 		if createErr != nil {
 			logger.Error("Error creating file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: createErr}))
 			return createErr
@@ -329,7 +337,7 @@ func (file *FileINode) flushAttempt(operation string) error {
 	logger.Info(fmt.Sprintf("Uploaded to DFS in %v (%.2f MB/s)", uploadDuration, throughputMBps),
 		file.logInfo(logger.Fields{Operation: operation, Bytes: written}))
 
-	file.Attrs.Size = written
+	file.updateAttrs(func(attrs *Attrs) { attrs.Size = written })
 
 	// Stat the file to get the server-assigned mtime after upload
 	// This is needed for cache validation on subsequent reads
@@ -338,8 +346,10 @@ func (file *FileINode) flushAttempt(operation string) error {
 		if err != nil {
 			logger.Warn("Failed to stat file after upload, mtime may be stale", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 		} else {
-			file.Attrs.Mtime = upstreamInfo.Mtime
-			file.Attrs.Size = upstreamInfo.Size
+			file.updateAttrs(func(attrs *Attrs) {
+				attrs.Mtime = upstreamInfo.Mtime
+				attrs.Size = upstreamInfo.Size
+			})
 		}
 	}
 
@@ -364,7 +374,8 @@ func (file *FileINode) Fsync(ctx context.Context, req *fuse.FsyncRequest) error 
 // Invalidates metadata cache, so next ls or stat gives up-to-date file attributes
 func (file *FileINode) InvalidateMetadataCache() {
 	logger.Debug("InvalidateMetadataCache ", file.logInfo(logger.Fields{}))
-	file.Attrs.Expires = file.FileSystem.Clock.Now().Add(-1 * time.Second)
+	expired := file.FileSystem.Clock.Now().Add(-1 * time.Second)
+	file.updateAttrs(func(attrs *Attrs) { attrs.Expires = expired })
 }
 
 // Responds on FUSE Chmod request
@@ -388,7 +399,7 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 				err_out = err
 			}
 			resp.Attr.Size = req.Size
-			file.Attrs.Size = req.Size
+			file.updateAttrs(func(attrs *Attrs) { attrs.Size = req.Size })
 		}
 		return err_out
 	}
@@ -400,18 +411,18 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	path := file.AbsolutePath()
 
 	if req.Valid.Mode() {
-		if err := ChmodOp(&file.Attrs, file.FileSystem, path, req, resp); err != nil {
+		if err := ChmodOp(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 			return err
 		}
 	}
 
 	if req.Valid.Uid() || req.Valid.Gid() {
-		if err := SetAttrChownOp(&file.Attrs, file.FileSystem, path, req, resp); err != nil {
+		if err := SetAttrChownOp(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 			return err
 		}
 	}
 
-	if err := UpdateTS(&file.Attrs, file.FileSystem, path, req, resp); err != nil {
+	if err := UpdateTS(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 		return err
 	}
 
@@ -452,7 +463,8 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 	//create staging file
 	absPath := file.AbsolutePath()
 	if !existsInDFS { // it  is a new file so create it in the DFS
-		w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, ComputePermissions(file.Attrs.Mode), false, file.Attrs.DFSGroupName)
+		cached := file.attrs()
+		w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, ComputePermissions(cached.Mode), false, cached.DFSGroupName)
 		if err != nil {
 			logger.Error("Failed to create file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 			return nil, err
@@ -460,7 +472,7 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 		// Save the writer for reuse during first flush, avoiding the redundant
 		// Close+Remove+Recreate cycle. The writer will be used in flushAttempt().
 		file.pendingDFSWriter = w
-		logger.Info("Created file in DFS with group (writer kept open)", file.logInfo(logger.Fields{Operation: operation, Group: file.Attrs.DFSGroupName}))
+		logger.Info("Created file in DFS with group (writer kept open)", file.logInfo(logger.Fields{Operation: operation, Group: cached.DFSGroupName}))
 	} else {
 		// Request to write to existing file - stat to verify it exists and get metadata.
 		// The error is passed through: only a backend "not found" is ENOENT, a
