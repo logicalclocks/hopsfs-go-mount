@@ -3,7 +3,7 @@
 package hopsfsmount
 
 import (
-	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -16,196 +16,189 @@ import (
 	"github.com/go-git/go-git/v5"
 	go_git_config "github.com/go-git/go-git/v5/config"
 	"github.com/stretchr/testify/require"
-	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
 
-func TestGitClone(t *testing.T) {
-	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
+const (
+	gitBranch   = "master"
+	gitUpstream = "upstream"
+	gitWorkers  = 16
+)
 
-		cloneDir := "cloneDir"
-		fullPath := filepath.Join(mountPoint, cloneDir)
-		cloneTestInternal(t, fullPath, nil)
-	})
-}
-
-func TestGitCloneMT(t *testing.T) {
+// TestGitOperations stresses the mount with gitWorkers concurrent git
+// workloads on one repository, each in its own clone on the mount: clone
+// the fork, add its upstream as a remote, fetch, rebase onto it, commit, run
+// gc and fsck, delete the clone. Workers alternate between go-git and the
+// git CLI for the clone and fetch; the CLI also tries link and symlink, so
+// the mount sees both sequences of calls.
+func TestGitOperations(t *testing.T) {
+	upstream, fork := gitFixtures(t)
 	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
-		clonePath1 := filepath.Join(mountPoint, "cloneDir1")
-		clonePath2 := filepath.Join(mountPoint, "cloneDir2")
+		clients := []struct {
+			name          string
+			cloneAndFetch func(repoPath string) error
+		}{{
+			"gitGoGit", func(repoPath string) error {
+				repo, err := git.PlainClone(repoPath, false, &git.CloneOptions{URL: "file://" + fork})
+				if err != nil {
+					return fmt.Errorf("go-git clone: %w", err)
+				}
+				if _, err := repo.CreateRemote(&go_git_config.RemoteConfig{Name: gitUpstream, URLs: []string{"file://" + upstream}}); err != nil {
+					return fmt.Errorf("go-git remote: %w", err)
+				}
+				refspec := go_git_config.RefSpec(fmt.Sprintf("+refs/heads/%s:refs/remotes/%s/%s", gitBranch, gitUpstream, gitBranch))
+				err = repo.Fetch(&git.FetchOptions{RemoteName: gitUpstream, RefSpecs: []go_git_config.RefSpec{refspec}})
+				if err != nil && !errors.Is(err, git.NoErrAlreadyUpToDate) {
+					return fmt.Errorf("go-git fetch: %w", err)
+				}
+				return nil
+			},
+		}, {
+			"gitCLI", func(repoPath string) error {
+				if _, err := runGit("", "clone", "-q", "file://"+fork, repoPath); err != nil {
+					return err
+				}
+				if _, err := runGit(repoPath, "remote", "add", gitUpstream, "file://"+upstream); err != nil {
+					return err
+				}
+				_, err := runGit(repoPath, "fetch", "-q", gitUpstream, gitBranch)
+				return err
+			},
+		}}
 
 		var wg sync.WaitGroup
-		wg.Add(2)
-		go cloneTestInternal(t, clonePath1, &wg)
-		go cloneTestInternal(t, clonePath2, &wg)
+		for i := range gitWorkers {
+			client := clients[i%len(clients)]
+			repoPath := filepath.Join(mountPoint, fmt.Sprintf("%s%d", client.name, i))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := gitWorkflow(t, repoPath, client.cloneAndFetch); err != nil {
+					t.Errorf("%s: %v", repoPath, err)
+				}
+			}()
+		}
 		wg.Wait()
 	})
 }
 
-func cloneTestInternal(t *testing.T, clonePath string, wg *sync.WaitGroup) {
-	//delete the dir if it already exists
-	_, err := os.Stat(clonePath)
-	if os.IsExist(err) {
-		err := rmDir(t, clonePath)
-		if err != nil {
-			t.Errorf("Faile to remove  %s. Error: %v", clonePath, err)
+// gitWorkflow removes what an earlier run left at repoPath, has cloneAndFetch
+// clone the fork there and fetch upstream, then runs the rest of the workflow
+// with the git CLI and deletes the clone.
+func gitWorkflow(t *testing.T, repoPath string, cloneAndFetch func(string) error) error {
+	if _, err := os.Stat(repoPath); err == nil {
+		if err := rmDir(t, repoPath); err != nil {
+			return fmt.Errorf("remove the previous run's %s: %w", repoPath, err)
 		}
 	}
-
-	_, err = exec.Command("git", "clone", "https://github.com/logicalclocks/hopsworks-tutorials", clonePath).Output()
+	if err := cloneAndFetch(repoPath); err != nil {
+		return err
+	}
+	steps := [][]string{
+		{"config", "user.name", "Admin"},
+		{"config", "user.email", "admin@hopsworks.ai"},
+		{"rebase", gitUpstream + "/" + gitBranch, gitBranch},
+	}
+	for _, args := range steps {
+		if _, err := runGit(repoPath, args...); err != nil {
+			return err
+		}
+	}
+	// The rebase replayed the fork's commit onto upstream's.
+	for _, name := range []string{"fork.txt", "upstream.txt"} {
+		if _, err := os.Stat(filepath.Join(repoPath, name)); err != nil {
+			return fmt.Errorf("after the rebase: %w", err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "dir00", "file00"), []byte("changed on the mount\n"), 0644); err != nil {
+		return err
+	}
+	steps = [][]string{
+		{"commit", "-q", "-a", "-m", "change on the mount"},
+		{"gc", "-q"},
+		{"fsck", "--no-progress", "--strict"},
+	}
+	for _, args := range steps {
+		if _, err := runGit(repoPath, args...); err != nil {
+			return err
+		}
+	}
+	count, err := runGit(repoPath, "rev-list", "--count", "HEAD")
 	if err != nil {
-		t.Errorf("Unable to clone the repo. Error: %v", err)
+		return err
 	}
-
-	//clean
-	err = rmDir(t, clonePath)
-	if err != nil {
-		t.Errorf("Faile to remove  %s. Error: %v", clonePath, err)
+	// base, upstream's commit, the fork's commit, the change on the mount
+	if strings.TrimSpace(count) != "4" {
+		return fmt.Errorf("HEAD has %s commits, want 4", strings.TrimSpace(count))
 	}
-
-	if wg != nil {
-		wg.Done()
+	if status, err := runGit(repoPath, "status", "--porcelain"); err != nil || status != "" {
+		return fmt.Errorf("git status: %q, %v", status, err)
 	}
-}
-
-func TestGit2(t *testing.T) {
-	withMount(t, "/", DelaySyncUntilClose, func(mountPoint string, hdfsAccessor HdfsAccessor) {
-
-		// mountPoint := "/tmp/mnt"
-		// repoName := "kube-hops-chef.git"
-		repoName := "hopsworks-tutorials.git"
-		cloneDir := "cloneDir0"
-
-		repoPath := filepath.Join(mountPoint, cloneDir)
-
-		//delete the dir if it already exists
-		_, err := os.Stat(repoPath)
-		if os.IsExist(err) {
-			err := rmDir(t, repoPath)
-			if err != nil {
-				t.Errorf("Faile to remove  %s. Error: %v", repoPath, err)
-			}
-		}
-
-		// clone repo
-		logger.Info(fmt.Sprintf("Cloning at path: %s ", repoPath), nil)
-		gitCloneOptions := &git.CloneOptions{
-			URL:               fmt.Sprintf("%s%s", "https://github.com/gibchikafa/", repoName),
-			RecurseSubmodules: git.DefaultSubmoduleRecursionDepth,
-			SingleBranch:      false,
-		}
-		repo, err := git.PlainClone(repoPath, false, gitCloneOptions)
-
-		require.Nil(t, err)
-		require.NotNil(t, repo)
-
-		// Add a new remote, with the default fetch refspec
-		remoteName := "logicalclocks"
-		remoteUrl := fmt.Sprintf("%s%s", "https://github.com/logicalclocks/", repoName)
-		logger.Info(fmt.Sprintf("Adding remote. Remote name: %s, remote url: %s", remoteName, remoteUrl), nil)
-		_, err = repo.CreateRemote(&go_git_config.RemoteConfig{
-			Name: remoteName,
-			URLs: []string{remoteUrl},
-		})
-
-		if err != nil {
-			t.Errorf("Failed %v", err.Error())
-		} else {
-			logger.Info(fmt.Sprintf("Successfully added remote %s. Url %s", remoteName, remoteUrl), nil)
-		}
-
-		//Get new remote list
-		_, err = repo.Remotes()
-		if err != nil {
-			t.Errorf("Failed %v", err.Error())
-		}
-
-		//status
-		_, err = repo.Worktree()
-		if err != nil {
-			t.Errorf("Failed %v", err.Error())
-		}
-
-		// get current branch name
-		ref, err := repo.Head()
-		if err != nil {
-			t.Errorf("Failed %v", err.Error())
-		}
-		currentBranch := strings.ReplaceAll(ref.Name().String(), "refs/heads/", "")
-
-		//pull from master
-		branchName := "master"
-		remoteName = "logicalclocks"
-		committerName := "Admin"
-		committerEmail := "admin@hopsworks.ai"
-
-		// Fetch all remotes
-		refspec := go_git_config.RefSpec("+refs/heads/" + branchName + ":refs/remotes/" + remoteName + "/" + branchName)
-		fetchOptions := &git.FetchOptions{
-			// Auth: &git_http.BasicAuth{
-			// Username: gitUsername,
-			// Password: gitToken,
-			// },
-			Force: true,
-			RefSpecs: []go_git_config.RefSpec{
-				refspec,
-			},
-			Progress:   os.Stdout,
-			RemoteName: remoteName}
-		err = repo.Fetch(fetchOptions)
-		if err != nil && err.Error() != "already up-to-date" {
-			t.Errorf("Failed %v", err.Error())
-		}
-
-		//set config
-		err = ExecuteOnPath(repoPath, "git", "config", "user.name", committerName)
-		if err != nil {
-			t.Errorf("Failed %v", err.Error())
-		}
-
-		err = ExecuteOnPath(repoPath, "git", "config", "user.email", committerEmail)
-		if err != nil {
-			t.Errorf("Failed %v", err.Error())
-		}
-
-		//Apply rebase
-		cmd := []string{"git", "rebase"}
-		if branchName != "" && remoteName != "" {
-			cmd = append(cmd, remoteName+"/"+branchName, currentBranch)
-			logger.Info(fmt.Sprintf("Applying git rebase:  `%s`", strings.Join(cmd, " ")), nil)
-
-			if err = ExecuteOnPath(repoPath, cmd...); err != nil && err.Error() != "already up-to-date" {
-				logger.Error(err.Error(), nil)
-				logger.Error("Aborting rebase", nil)
-				ExecuteOnPath(repoPath, "git", "rebase", "--abort") //Noted if an error occurs the HEAD is detached
-				t.Errorf("Fail %s, %v", strings.Join(cmd, " "), err)
-			}
-		} else {
-			t.Errorf("provide branch and origin")
-		}
-
-		//clean
-		err = rmDir(t, repoPath)
-		if err != nil {
-			t.Errorf("Faile to remove  %s. Error: %v", repoPath, err)
-		}
-	})
-}
-
-func ExecuteOnPath(path string, args ...string) error {
-	logger.Info(fmt.Sprintf("Executing command `%s` on path %s", strings.Join(args, " "), path), nil)
-	commandArgs := append([]string(nil), args...)
-	if len(commandArgs) > 0 && commandArgs[0] == "git" {
-		commandArgs = append([]string{"git", "-c", "safe.directory=" + path}, commandArgs[1:]...)
+	if err := rmDir(t, repoPath); err != nil {
+		return fmt.Errorf("delete %s: %w", repoPath, err)
 	}
-	c := exec.Command(commandArgs[0], commandArgs[1:]...)
-	c.Dir = path
-	c.Env = os.Environ()
-
-	buf := bytes.NewBuffer(nil)
-	c.Stderr = buf
-	err := c.Run()
-	if err != nil {
-		return errors.New(err.Error() + ". " + buf.String())
+	if _, err := os.Stat(repoPath); !os.IsNotExist(err) {
+		return fmt.Errorf("%s still there after the delete: %v", repoPath, err)
 	}
 	return nil
+}
+
+// gitFixtures creates, on local disk, an upstream repository and a fork of it
+// whose master branches each have one commit the other lacks. The tree has
+// 50 files in 5 directories, up to 128 KB each, and one 8 MB file, all of
+// random content, so the packs carry large incompressible objects.
+func gitFixtures(t *testing.T) (upstream, fork string) {
+	t.Helper()
+	dir := t.TempDir()
+	upstream = filepath.Join(dir, "upstream")
+	fork = filepath.Join(dir, "fork")
+	run := func(dir string, args ...string) {
+		t.Helper()
+		identity := []string{"-c", "user.name=fixture", "-c", "user.email=fixture@hopsworks.ai"}
+		out, err := runGit(dir, append(identity, args...)...)
+		require.NoError(t, err, out)
+	}
+	write := func(path string, size int) {
+		t.Helper()
+		data := make([]byte, size)
+		_, err := rand.Read(data)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+		require.NoError(t, os.WriteFile(path, data, 0644))
+	}
+
+	run("", "init", "-q", "-b", gitBranch, upstream)
+	for d := 0; d < 5; d++ {
+		for f := 0; f < 10; f++ {
+			write(filepath.Join(upstream, fmt.Sprintf("dir%02d", d), fmt.Sprintf("file%02d", f)), 1024<<(f%8))
+		}
+	}
+	write(filepath.Join(upstream, "blob.bin"), 8<<20)
+	run(upstream, "add", "-A")
+	run(upstream, "commit", "-q", "-m", "base")
+
+	run("", "clone", "-q", upstream, fork)
+	write(filepath.Join(fork, "fork.txt"), 4096)
+	run(fork, "add", "-A")
+	run(fork, "commit", "-q", "-m", "fork's commit")
+
+	write(filepath.Join(upstream, "upstream.txt"), 4096)
+	run(upstream, "add", "-A")
+	run(upstream, "commit", "-q", "-m", "upstream's commit")
+	return upstream, fork
+}
+
+// runGit runs git in dir, or in the current directory when dir is empty, and
+// returns its standard output; the error carries standard error.
+// safe.directory, because git refuses a repository owned by a user other
+// than the caller.
+func runGit(dir string, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-c", "safe.directory=*"}, args...)...)
+	cmd.Dir = dir
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return string(out), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, stderr.String())
+	}
+	return string(out), nil
 }
