@@ -26,8 +26,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
 
 // ============================================================================
@@ -38,14 +36,7 @@ import (
 // backend setup and cleanup performed OUTSIDE the FUSE mount.
 func connectBackend(t testing.TB) HdfsAccessor {
 	t.Helper()
-	logLevel := strings.TrimSpace(os.Getenv("HOPSFS_TEST_LOG_LEVEL"))
-	if logLevel == "" {
-		logLevel = "ERROR"
-	}
-	logger.InitLogger(logLevel, false, "")
-	if err := InitConnectionUser(); err != nil {
-		t.Fatalf("InitConnectionUser: %v", err)
-	}
+	initTestProcess(t)
 	tlsEnabled, err := testTLSEnabled()
 	if err != nil {
 		t.Fatalf("testTLSEnabled: %v", err)
@@ -126,7 +117,7 @@ func withVirtualMount(t testing.TB, srcDir string, virtualConfigs []VirtualDirec
 		StagingCache = NewStagingFileCache(10240)
 		t.Cleanup(func() {
 			if StagingCache != nil {
-				StagingCache.Clear()
+				StagingCache.Shutdown()
 				StagingCache = nil
 			}
 		})
@@ -135,14 +126,7 @@ func withVirtualMount(t testing.TB, srcDir string, virtualConfigs []VirtualDirec
 	retryPolicy := NewDefaultRetryPolicy(WallClock{})
 	retryPolicy.MaxAttempts = 1
 
-	logLevel := strings.TrimSpace(os.Getenv("HOPSFS_TEST_LOG_LEVEL"))
-	if logLevel == "" {
-		logLevel = "ERROR"
-	}
-	logger.InitLogger(logLevel, false, "")
-	if err := InitConnectionUser(); err != nil {
-		t.Fatalf("InitConnectionUser: %v", err)
-	}
+	initTestProcess(t)
 	tlsEnabled, err := testTLSEnabled()
 	if err != nil {
 		t.Fatalf("testTLSEnabled: %v", err)
