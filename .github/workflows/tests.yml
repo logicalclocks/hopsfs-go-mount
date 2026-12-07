@@ -35,4 +35,6 @@ jobs:
         # refs/pull/<n>/merge: the build tests what would land.
         SHA: ${{ github.sha }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
-      run: hopsfs-standalone/ci/jenkins-run.sh hopsfs-go-mount-pull "$SHA" "$PR_NUMBER"
+      # exec: the runner signals a cancel to the step's shell only, which
+      # dies without passing it on; jenkins-run.sh must get it to stop Jenkins.
+      run: exec hopsfs-standalone/ci/jenkins-run.sh hopsfs-go-mount-pull "$SHA" "$PR_NUMBER"
