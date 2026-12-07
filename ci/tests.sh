@@ -4,9 +4,7 @@
 # Runs the hopsfs-go-mount tests, FUSE included, inside the container that
 # hopsfs-standalone's ci/hopsfs-ci.sh test --fuse starts next to a running
 # HopsFS standalone (see the Jenkinsfile), which sets NAMENODE_ADDRESS and
-# runs this as root. Builds against the hopsfs-go-client checkout in
-# ./hopsfs-go-client through a go.work: master calls client APIs newer than
-# the release go.mod pins.
+# runs this as root.
 
 set -euo pipefail
 
@@ -21,12 +19,6 @@ git config --global --add safe.directory '*'
 mock_version="$(sed -n 's|^[[:space:]]*github.com/golang/mock \(v[^ ]*\).*|\1|p' go.mod | head -1)"
 [ -n "$mock_version" ] || { echo "no github.com/golang/mock requirement in go.mod" >&2; exit 1; }
 GOBIN=/usr/local/bin go install "github.com/golang/mock/mockgen@$mock_version"
-
-# Outside the checkout, so the go.work never shows up in it.
-src="$(pwd)"
-mkdir -p /tmp/gowork
-(cd /tmp/gowork && go work init "$src" "$src/hopsfs-go-client")
-export GOWORK=/tmp/gowork/go.work
 
 make -s mock
 
