@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	_ "bazil.org/fuse/fs/fstestutil"
@@ -104,34 +105,42 @@ func main() {
 	}
 	hopsfsmount.InitStagingFileCache()
 
-	defer func() {
-		if hopsfsmount.StagingCache != nil {
-			hopsfsmount.StagingCache.Shutdown()
-		}
-		fileSystem.Unmount(mountPoint)
-		logger.Info("Closing...", nil)
-		c.Close()
-		logger.Info("Closed...", nil)
-	}()
-
+	// Taken by whichever ends the process first, a signal or Serve returning,
+	// and never released: the other waits on it until the process exits.
+	var exitMu sync.Mutex
 	go func() {
-		for x := range sigs {
-			//Handling INT/TERM signals - trying to gracefully unmount and exit
-			//TODO: before doing that we need to finish deferred flushes
-			logger.Info(fmt.Sprintf("Received signal: %s", x.String()), nil)
-			if hopsfsmount.StagingCache != nil {
-				hopsfsmount.StagingCache.Shutdown()
-			}
-			fileSystem.Unmount(mountPoint) // this will cause Serve() call below to exit
-			// Also reseting retry policy properties to stop useless retries
-			retryPolicy.MaxAttempts = 0
-			retryPolicy.MaxDelay = 0
-		}
+		x := <-sigs
+		logger.Info(fmt.Sprintf("Received signal: %s", x.String()), nil)
+		exitMu.Lock()
+		// Exits without waiting for Serve, which never returns where another
+		// process owns the kernel mount (the CSI sidecar, whose fusermount3 does
+		// nothing on an unmount). Every close() that returned has uploaded its
+		// file in FLUSH; a file still open fails its close.
+		unmountAndExit(fileSystem, mountPoint)
 	}()
 	err = fileSystem.Serve(c)
+	// Logged before the lock: a signal handled at the same moment exits 0.
 	if err != nil {
-		logger.Fatal(fmt.Sprintf("Failed to serve FS. Error: %v", err), nil)
+		logger.Error(fmt.Sprintf("Failed to serve FS. Error: %v", err), nil)
 	}
+	exitMu.Lock()
+	if err != nil {
+		os.Exit(1)
+	}
+	unmountAndExit(fileSystem, mountPoint)
+}
+
+// unmountAndExit shuts down the staging cache, unmounts and exits 0. The
+// unmount fails where the mount was already detached, as by the legacy
+// container's preStop umount -l, which also ends Serve when no file is open.
+func unmountAndExit(fileSystem *hopsfsmount.FileSystem, mountPoint string) {
+	if hopsfsmount.StagingCache != nil {
+		hopsfsmount.StagingCache.Shutdown()
+	}
+	if err := fileSystem.Unmount(mountPoint); err != nil {
+		logger.Warn(fmt.Sprintf("Unable to unmount FS on exit. Error: %v", err), nil)
+	}
+	os.Exit(0)
 }
 
 func createStagingDir() {

@@ -116,9 +116,9 @@ func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 }
 
 // Unmounts the filesysten (invokes fusermount tool)
-func (filesystem *FileSystem) Unmount(mountPoint string) {
+func (filesystem *FileSystem) Unmount(mountPoint string) error {
 	if !filesystem.Mounted {
-		return
+		return nil
 	}
 	filesystem.Mounted = false
 	logger.Info("Unmounting...", nil)
@@ -131,10 +131,7 @@ func (filesystem *FileSystem) Unmount(mountPoint string) {
 	for _, f := range filesystem.closeOnUnmount {
 		f.Close()
 	}
-
-	if err != nil {
-		logger.Fatal(fmt.Sprintf("Unable to unmount FS. Error: %v", err), nil)
-	}
+	return err
 }
 
 // Returns root directory of the filesystem. Its attrs start expired, so the first
