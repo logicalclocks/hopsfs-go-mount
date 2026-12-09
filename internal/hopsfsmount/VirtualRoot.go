@@ -28,9 +28,9 @@ import (
 // the corresponding HopsFS path. Operations inside the leaf use normal HopsFS
 // semantics, subject only to backend permissions.
 //
-// The Parent chain crosses the boundary transparently because DirINode.Parent
+// The parent chain crosses the boundary transparently because a node's parent
 // has interface type Pather (see path.go): a real *DirINode reached through a
-// synthetic ancestor carries the *VirtualDirINode as its Parent, and AbsolutePath()
+// synthetic ancestor carries the *VirtualDirINode as its parent, and AbsolutePath()
 // walks up through it without caring which kind of node it traverses.
 type VirtualDirINode struct {
 	baseDirNode
@@ -66,15 +66,17 @@ func (dir *VirtualDirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	if dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
+	if dir.FileSystem.Clock.Now().After(dir.attrs().Expires) {
 		if err := dir.refreshSyntheticAttrs(); err != nil {
 			return err
 		}
 	} else {
-		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrDir, Path: path.Join(dir.AbsolutePath()), FileSize: dir.Attrs.Size,
-			IsDir: dir.Attrs.Mode.IsDir(), IsRegular: dir.Attrs.Mode.IsRegular()})
+		cached := dir.attrs()
+		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrDir, Path: path.Join(dir.AbsolutePath()), FileSize: cached.Size,
+			IsDir: cached.Mode.IsDir(), IsRegular: cached.Mode.IsRegular()})
 	}
-	return dir.Attrs.ConvertAttrToFuse(a)
+	attrs := dir.attrs()
+	return attrs.ConvertAttrToFuse(a)
 }
 
 // Responds on FUSE request to read directory.
@@ -106,7 +108,7 @@ func (dir *VirtualDirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, erro
 			entries = append(entries, fuse.Dirent{Inode: syntheticInode(path.Join("/", dir.config.Name, childRelPath)), Name: childName, Type: fuse.DT_Unknown})
 			continue
 		}
-		entries = append(entries, fuse.Dirent{Inode: child.Attrs.Inode, Name: childName, Type: fuse.DT_Dir})
+		entries = append(entries, fuse.Dirent{Inode: child.attrs().Inode, Name: childName, Type: fuse.DT_Dir})
 	}
 	return entries, nil
 }
@@ -232,8 +234,7 @@ func (dir *VirtualDirINode) ensureSyntheticDirectoryChild(operation string, relP
 	node := &VirtualDirINode{
 		baseDirNode: baseDirNode{
 			FileSystem: dir.FileSystem,
-			Parent:     dir,
-			Attrs:      attrs,
+			attrCache:  attrCache{attr: attrs, parentPather: dir},
 		},
 		config:  dir.config,
 		relPath: relPath,
@@ -288,12 +289,14 @@ func (dir *VirtualDirINode) refreshSyntheticAttrs() error {
 	if !backendAttrs.Mode.IsDir() {
 		return fmt.Errorf("virtual directory path %q is not a directory", statPath)
 	}
-	backendAttrs.Name = dir.Attrs.Name
-	backendAttrs.Inode = dir.Attrs.Inode
 	if backendAttrs.Expires.IsZero() {
 		backendAttrs.Expires = dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)
 	}
-	dir.Attrs = backendAttrs
+	dir.updateAttrs(func(attrs *Attrs) {
+		backendAttrs.Name = attrs.Name
+		backendAttrs.Inode = attrs.Inode
+		*attrs = backendAttrs
+	})
 	return nil
 }
 
@@ -305,7 +308,7 @@ func (dir *VirtualDirINode) rejectMutation(operation, candidatePath string) erro
 }
 
 // addOrUpdateChildInodeAttrs caches a child inode under name. New real-backed children
-// are wired with dir as their Parent so AbsolutePath() walks up through the synthetic
+// are wired with dir as their parent so AbsolutePath() walks up through the synthetic
 // chain to the correct backend path.
 func (dir *VirtualDirINode) addOrUpdateChildInodeAttrs(operation, name string, attrs Attrs) fs.Node {
 	return dir.addOrUpdateChild(dir, name, attrs, false)
@@ -342,15 +345,15 @@ func (filesystem *FileSystem) lookupVirtualRoot(dir *DirINode, opName, name stri
 	if node := dir.getChildInode(opName, name); node != nil {
 		switch cached := node.(type) {
 		case *VirtualDirINode:
-			if cached.config.Name == virtualDirectory.Name && cached.relPath == "" && !filesystem.virtualRootCollision(name) && !now.After(cached.Attrs.Expires) {
+			if cached.config.Name == virtualDirectory.Name && cached.relPath == "" && !filesystem.virtualRootCollision(name) && !now.After(cached.attrs().Expires) {
 				return cached, true, nil
 			}
 		case *DirINode:
-			if !now.After(cached.Attrs.Expires) {
+			if !now.After(cached.attrs().Expires) {
 				return cached, true, nil
 			}
 		case *FileINode:
-			if !now.After(cached.Attrs.Expires) {
+			if !now.After(cached.attrs().Expires) {
 				return cached, true, nil
 			}
 		}
@@ -448,8 +451,7 @@ func (filesystem *FileSystem) ensureVirtualRootChild(dir *DirINode, virtualDirec
 	node := &VirtualDirINode{
 		baseDirNode: baseDirNode{
 			FileSystem: filesystem,
-			Parent:     dir,
-			Attrs:      attrs,
+			attrCache:  attrCache{attr: attrs, parentPather: dir},
 		},
 		config:  virtualDirectory,
 		relPath: "",

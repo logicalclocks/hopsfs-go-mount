@@ -811,9 +811,7 @@ func TestSeekSmallFile(t *testing.T) {
 
 func seekTest(t *testing.T, dataSize int, diskSeekTestFile string, dfsSeekTestFile string) {
 	addresses := strings.Join(testNameNodeAddresses(), ",")
-	if err := InitConnectionUser(); err != nil {
-		t.Fatalf("Error/InitConnectionUser: %v", err)
-	}
+	initTestProcess(t)
 
 	tlsEnabled, err := testTLSEnabled()
 	if err != nil {
@@ -1133,6 +1131,29 @@ func testNameNodeAddresses() []string {
 	return filtered
 }
 
+var testProcessInit struct {
+	once sync.Once
+	err  error
+}
+
+// initTestProcess sets the logger and the connection user, which the mount
+// sets once at startup, once per test process: tests run mounts at the same
+// time, and the goroutines of one mount read both while another starts.
+func initTestProcess(t testing.TB) {
+	t.Helper()
+	testProcessInit.once.Do(func() {
+		logLevel := strings.TrimSpace(os.Getenv("HOPSFS_TEST_LOG_LEVEL"))
+		if logLevel == "" {
+			logLevel = "ERROR"
+		}
+		logger.InitLogger(logLevel, false, "")
+		testProcessInit.err = InitConnectionUser()
+	})
+	if testProcessInit.err != nil {
+		t.Fatalf("Error/InitConnectionUser: %v", testProcessInit.err)
+	}
+}
+
 func withMount(t testing.TB, srcDir string, delaySyncUntilClose bool, fn func(mntPath string, hdfsAccessor HdfsAccessor)) {
 	t.Helper()
 	withMountAndPrefixes(t, srcDir, delaySyncUntilClose, []string{"*"}, fn)
@@ -1147,7 +1168,7 @@ func withMountAndPrefixes(t testing.TB, srcDir string, delaySyncUntilClose bool,
 		StagingCache = NewStagingFileCache(10240)
 		t.Cleanup(func() {
 			if StagingCache != nil {
-				StagingCache.Clear()
+				StagingCache.Shutdown()
 				StagingCache = nil
 			}
 		})
@@ -1156,14 +1177,7 @@ func withMountAndPrefixes(t testing.TB, srcDir string, delaySyncUntilClose bool,
 	// Wrapping with FaultTolerantHdfsAccessor
 	retryPolicy := NewDefaultRetryPolicy(WallClock{})
 	retryPolicy.MaxAttempts = 1 // for quick failure
-	logLevel := strings.TrimSpace(os.Getenv("HOPSFS_TEST_LOG_LEVEL"))
-	if logLevel == "" {
-		logLevel = "ERROR"
-	}
-	logger.InitLogger(logLevel, false, "")
-	if err := InitConnectionUser(); err != nil {
-		t.Fatalf("Error/InitConnectionUser: %v", err)
-	}
+	initTestProcess(t)
 	tlsEnabled, err := testTLSEnabled()
 	if err != nil {
 		t.Fatalf("%v", err)

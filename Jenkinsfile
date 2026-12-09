@@ -30,10 +30,6 @@ b7250caac50837e8b4e79bede7964f255c035250: one exact commit (full hash), which mu
         STANDALONE_REPO = 'https://github.com/logicalclocks/hopsfs-standalone.git'
         STANDALONE_BRANCH = 'main'
         STANDALONE_DIR = "${WORKSPACE}@hopsfs-standalone"
-        // The mount builds against client master through a go.work (ci/tests.sh)
-        // until go.mod pins a client release with the APIs it calls.
-        CLIENT_REPO = 'https://github.com/logicalclocks/hopsfs-go-client.git'
-        CLIENT_BRANCH = 'master'
         HOPSFS_CI = "${WORKSPACE}@hopsfs-standalone/ci/hopsfs-ci.sh"
         HOPSFS_CI_SUFFIX = "ci_${env.JOB_BASE_NAME.replaceAll('[^a-zA-Z0-9]', '').toLowerCase()}"
         HOPSFS_CI_MYSQL_PORT = '19406'
@@ -42,13 +38,10 @@ b7250caac50837e8b4e79bede7964f255c035250: one exact commit (full hash), which mu
         HOPSFS_CI_MAVEN_SETTINGS = credentials('HOPS_MAVEN_SETTINGS_FILE')
     }
     stages {
-        stage('checkout hopsfs-standalone and hopsfs-go-client') {
+        stage('checkout hopsfs-standalone') {
             steps {
                 dir("${STANDALONE_DIR}") {
                     git url: "${STANDALONE_REPO}", branch: "${STANDALONE_BRANCH}"
-                }
-                dir('hopsfs-go-client') {
-                    git url: "${CLIENT_REPO}", branch: "${CLIENT_BRANCH}"
                 }
             }
         }

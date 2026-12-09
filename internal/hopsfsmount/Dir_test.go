@@ -573,7 +573,7 @@ func TestNegativeCacheInvalidatedByMkdir(t *testing.T) {
 	hdfsAccessor.EXPECT().Chown("/newdir", gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	node, err := root.(*DirINode).Mkdir(nil, &fuse.MkdirRequest{Name: "newdir", Mode: os.ModeDir | os.FileMode(0755)})
 	assert.Nil(t, err)
-	assert.Equal(t, "newdir", node.(*DirINode).Attrs.Name)
+	assert.Equal(t, "newdir", node.(*DirINode).attrs().Name)
 
 	// Subsequent lookup should find the directory (not return ENOENT from cache)
 	node2, err := root.(*DirINode).Lookup(nil, "newdir")
@@ -644,7 +644,7 @@ func TestMkdir(t *testing.T) {
 	hdfsAccessor.EXPECT().MkdirWithGroup(dir, os.FileMode(0757)|os.ModeDir, gomock.Any()).Return(nil)
 	node, err := root.(*DirINode).Mkdir(nil, &fuse.MkdirRequest{Name: "foo", Mode: os.FileMode(0757) | os.ModeDir})
 	assert.Nil(t, err)
-	assert.Equal(t, "foo", node.(*DirINode).Attrs.Name)
+	assert.Equal(t, "foo", node.(*DirINode).attrs().Name)
 }
 
 // Testing Chmod and Chown
@@ -662,10 +662,10 @@ func TestSetattr(t *testing.T) {
 	hdfsAccessor.EXPECT().Chmod(dir, os.FileMode(0777)).Return(nil).AnyTimes()
 	err := node.(*DirINode).Setattr(nil, &fuse.SetattrRequest{Mode: os.FileMode(0777), Valid: fuse.SetattrMode}, &fuse.SetattrResponse{})
 	assert.Nil(t, err)
-	assert.Equal(t, os.FileMode(0777), node.(*DirINode).Attrs.Mode)
+	assert.Equal(t, os.FileMode(0777), node.(*DirINode).attrs().Mode)
 
 	hdfsAccessor.EXPECT().Chown(dir, "root", gomock.Any()).Return(nil).AnyTimes()
 	err = node.(*DirINode).Setattr(nil, &fuse.SetattrRequest{Uid: 0, Valid: fuse.SetattrUid}, &fuse.SetattrResponse{})
 	assert.Nil(t, err)
-	assert.Equal(t, uint32(0), node.(*DirINode).Attrs.Uid)
+	assert.Equal(t, uint32(0), node.(*DirINode).attrs().Uid)
 }

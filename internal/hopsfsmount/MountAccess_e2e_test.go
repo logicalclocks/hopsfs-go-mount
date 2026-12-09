@@ -146,6 +146,7 @@ func TestMountChecksReadAccessOfCachedFiles(t *testing.T) {
 	// the suite's user again.
 	t.Cleanup(func() { _ = InitConnectionUser() })
 	setForTest(t, &ForceOverrideUsername, "gohdfs1")
+	require.NoError(t, InitConnectionUser())
 	withMount(t, base, DelaySyncUntilClose, func(mnt string, _ HdfsAccessor) {
 		for name, revoke := range revocations {
 			path := filepath.Join(mnt, name)

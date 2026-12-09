@@ -1,0 +1,60 @@
+// Copyright (c) Hopsworks AB. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for details.
+
+package hopsfsmount
+
+import "sync"
+
+// attrCache holds a node's cached attributes and its parent, which with the
+// attributes' Name give the node's path. It is embedded in FileINode and
+// baseDirNode, and only these methods touch its fields.
+//
+// attrMu is the last lock taken: whatever a caller holds, no other lock is
+// taken and no NameNode call is made while it is held, so it adds no lock
+// order. A caller that reads, calls the NameNode and writes back holds it
+// for neither step.
+type attrCache struct {
+	attrMu       sync.Mutex
+	attr         Attrs
+	parentPather Pather // nil for the mount root
+}
+
+func (c *attrCache) attrs() Attrs {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	return c.attr
+}
+
+func (c *attrCache) setAttrs(a Attrs) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	c.attr = a
+}
+
+// updateAttrs changes some of the attributes in place. update runs with
+// attrMu held, so it may only assign fields.
+func (c *attrCache) updateAttrs(update func(*Attrs)) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	update(&c.attr)
+}
+
+func (c *attrCache) nameAndParent() (string, Pather) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	return c.attr.Name, c.parentPather
+}
+
+func (c *attrCache) isRoot() bool {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	return c.parentPather == nil
+}
+
+// move records a rename of the node.
+func (c *attrCache) move(parent Pather, name string) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	c.parentPather = parent
+	c.attr.Name = name
+}

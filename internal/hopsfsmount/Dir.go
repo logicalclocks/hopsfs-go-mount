@@ -42,14 +42,15 @@ var _ fs.NodeCreater = (*DirINode)(nil)
 var _ fs.NodeFsyncer = (*DirINode)(nil)
 
 // AbsolutePath returns the absolute backend path of this real directory node by
-// walking up the Parent chain. Defined on *DirINode (not the embedded baseDirNode)
+// walking up the parent chain. Defined on *DirINode (not the embedded baseDirNode)
 // so that callers from within methods on this type get the correct dispatch when
 // they call dir.AbsolutePath() in operational code.
 func (dir *DirINode) AbsolutePath() string {
-	if dir.Parent == nil {
+	name, parent := dir.nameAndParent()
+	if parent == nil {
 		return dir.FileSystem.SrcDir
 	}
-	return path.Join(dir.Parent.AbsolutePath(), dir.Attrs.Name)
+	return path.Join(parent.AbsolutePath(), name)
 }
 
 // AbsolutePathForChild returns the absolute backend path of a named child.
@@ -62,21 +63,23 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	dir.lockMutex()
 	defer dir.unlockMutex()
 
-	if dir.entriesChanged.Swap(false) || dir.FileSystem.Clock.Now().After(dir.Attrs.Expires) {
+	if dir.entriesChanged.Swap(false) || dir.FileSystem.Clock.Now().After(dir.attrs().Expires) {
 		var err error
-		if dir.Parent == nil {
+		if dir.isRoot() {
 			err = dir.refreshRootAttrs()
 		} else {
-			err = refreshAttrsFromParent(dir.Parent, dir, GetattrDir, dir.Attrs.Name, &dir.Attrs)
+			err = refreshAttrsFromParent(&dir.attrCache, dir, GetattrDir)
 		}
 		if err != nil {
 			return err
 		}
 	} else {
-		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrDir, Path: path.Join(dir.AbsolutePath()), FileSize: dir.Attrs.Size,
-			IsDir: dir.Attrs.Mode.IsDir(), IsRegular: dir.Attrs.Mode.IsRegular()})
+		cached := dir.attrs()
+		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrDir, Path: path.Join(dir.AbsolutePath()), FileSize: cached.Size,
+			IsDir: cached.Mode.IsDir(), IsRegular: cached.Mode.IsRegular()})
 	}
-	return dir.Attrs.ConvertAttrToFuse(a)
+	attrs := dir.attrs()
+	return attrs.ConvertAttrToFuse(a)
 }
 
 // Responds on FUSE request to lookup the directory.
@@ -90,7 +93,7 @@ func (dir *DirINode) Lookup(ctx context.Context, name string) (fs.Node, error) {
 // LookupInt is the unlocked form of Lookup. Callers (Lookup itself, renameInt) must
 // already hold dir.dirMutex.
 func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
-	if dir.Parent == nil && dir.FileSystem.HasVirtualDirectory() {
+	if dir.isRoot() && dir.FileSystem.HasVirtualDirectory() {
 		if node, handled, err := dir.FileSystem.lookupVirtualRoot(dir, opName, name); handled || err != nil {
 			return node, err
 		}
@@ -157,7 +160,7 @@ func (dir *DirINode) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
 		}
 	}
 
-	if dir.Parent == nil && dir.FileSystem.HasVirtualDirectory() {
+	if dir.isRoot() && dir.FileSystem.HasVirtualDirectory() {
 		var err error
 		entries, err = dir.FileSystem.appendVirtualRootEntries(dir, entries)
 		if err != nil {
@@ -276,7 +279,10 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 	}
 	if err == nil {
 		// update the attributes of the file now.
-		_, err = dir.statInodeInHopsFS(Create, file.Attrs.Name, &file.Attrs)
+		var attrs Attrs
+		if _, err = dir.statInodeInHopsFS(Create, req.Name, &attrs); err == nil {
+			file.setAttrs(attrs)
+		}
 	}
 	if err != nil {
 		logger.Error("File creation failed", logger.Fields{Operation: Create, Path: targetPath, Mode: req.Mode, Flags: req.Flags, Error: err})
@@ -366,20 +372,20 @@ func (dir *DirINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp
 	}
 
 	if req.Valid.Mode() {
-		if err := ChmodOp(&dir.Attrs, dir.FileSystem, path, req, resp); err != nil {
+		if err := ChmodOp(&dir.attrCache, dir.FileSystem, path, req, resp); err != nil {
 			logger.Warn("Setattr (chmod) failed. ", logger.Fields{Operation: Chmod, Path: path, Mode: req.Mode})
 			return err
 		}
 	}
 
 	if req.Valid.Uid() || req.Valid.Gid() {
-		if err := SetAttrChownOp(&dir.Attrs, dir.FileSystem, path, req, resp); err != nil {
+		if err := SetAttrChownOp(&dir.attrCache, dir.FileSystem, path, req, resp); err != nil {
 			logger.Warn("Setattr (chown/chgrp )failed", logger.Fields{Operation: Chmod, Path: path, UID: req.Uid, GID: req.Gid})
 			return err
 		}
 	}
 
-	if err := UpdateTS(&dir.Attrs, dir.FileSystem, path, req, resp); err != nil {
+	if err := UpdateTS(&dir.attrCache, dir.FileSystem, path, req, resp); err != nil {
 		return err
 	}
 
@@ -428,7 +434,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	// Reject renaming a configured virtual-root name. The name is reserved by configuration;
 	// allowing the rename would either ENOENT against the backend (no real collision) or
 	// silently rename a colliding real entry while leaving the virtual still visible.
-	if srcParent.Parent == nil {
+	if srcParent.isRoot() {
 		if _, isVirtual := srcParent.FileSystem.virtualDirectoryConfigByName(oldName); isVirtual {
 			logger.Warn("Rename rejected: source name is a configured virtual root",
 				logger.Fields{Operation: operationName, Path: srcParent.AbsolutePathForChild(oldName)})
@@ -481,16 +487,14 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	// would have intercepted before reaching this function).
 	if fnode, ok := srcInode.(*FileINode); ok {
 		logger.Trace("Rename src is file", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
-		fnode.Attrs.Name = newName
-		fnode.Parent = dstDir
+		fnode.move(dstDir, newName)
 		srcParent.FileSystem.tracker.moved(&fnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, fnode)
 	}
 
 	if dnode, ok := srcInode.(*DirINode); ok {
 		logger.Trace("Rename src is dir", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
-		dnode.Attrs.Name = newName
-		dnode.Parent = dstDir
+		dnode.move(dstDir, newName)
 		srcParent.FileSystem.tracker.moved(&dnode.trackedNode, &dstDir.baseDirNode, newName)
 		dstDir.adoptChildInode(Rename, newName, dnode)
 	}
@@ -512,12 +516,14 @@ func (dir *DirINode) refreshRootAttrs() error {
 		logger.Warn("Stat of the mounted directory failed", logger.Fields{Operation: GetattrDir, Path: dir.FileSystem.SrcDir, Error: err})
 		return err
 	}
-	attrs.Name = dir.Attrs.Name
-	attrs.Inode = dir.Attrs.Inode
 	if attrs.Expires.IsZero() {
 		attrs.Expires = dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)
 	}
-	dir.Attrs = attrs
+	dir.updateAttrs(func(cur *Attrs) {
+		attrs.Name = cur.Name
+		attrs.Inode = cur.Inode
+		*cur = attrs
+	})
 	return nil
 }
 
@@ -542,7 +548,7 @@ func (dir *DirINode) statInodeInHopsFS(operation, name string, attrs *Attrs) (fs
 
 // addOrUpdateChildInodeAttrs caches a child inode under name, for a request
 // that hands the node to the kernel. New children are wired with dir as their
-// Parent so AbsolutePath() walks up through the real-tree type.
+// parent so AbsolutePath() walks up through the real-tree type.
 func (dir *DirINode) addOrUpdateChildInodeAttrs(operation, name string, attrs Attrs) fs.Node {
 	return dir.addOrUpdateChild(dir, name, attrs, false)
 }

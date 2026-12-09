@@ -567,9 +567,11 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 			return nil, nil
 		}
 
-		// Update file.Attrs with upstream metadata so closeStaging can use correct mtime for caching
-		file.Attrs.Size = upstreamInfo.Size
-		file.Attrs.Mtime = upstreamInfo.Mtime
+		// Update the file's attributes with upstream metadata so closeStaging can use correct mtime for caching
+		file.updateAttrs(func(attrs *Attrs) {
+			attrs.Size = upstreamInfo.Size
+			attrs.Mtime = upstreamInfo.Mtime
+		})
 
 		if checkRead {
 			if err := file.checkReadAccess(absPath); err != nil {
@@ -590,7 +592,7 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 	}
 
 	// Not in cache or stale - check if we should download
-	if !c.ShouldCache(int64(file.Attrs.Size), absPath, true) {
+	if !c.ShouldCache(int64(file.attrs().Size), absPath, true) {
 		return nil, nil
 	}
 
