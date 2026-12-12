@@ -21,7 +21,11 @@ type baseDirNode struct {
 	children      map[string]fs.Node   // Cached directory entries
 	negativeCache map[string]time.Time // Caches "not found" results: name -> expiry time
 	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache
-	dirMutex      sync.Mutex           // One read or write operation on a directory at a time
+	// One change of the directory at a time, and no lookup during it. Lookups of different
+	// names share it, each holding its name's lock, so two lookups of one name do not both
+	// stat. Lock order: dirMutex, then a name lock, then childrenMutex.
+	dirMutex  sync.RWMutex
+	nameLocks [32]sync.Mutex
 	trackedNode
 }
 
@@ -228,6 +232,24 @@ func (dir *baseDirNode) lockMutex() {
 
 func (dir *baseDirNode) unlockMutex() {
 	dir.dirMutex.Unlock()
+}
+
+// nameLockIndex is the name lock a lookup of name holds.
+func (dir *baseDirNode) nameLockIndex(name string) int {
+	hasher := fnv.New32a()
+	_, _ = hasher.Write([]byte(name))
+	return int(hasher.Sum32() % uint32(len(dir.nameLocks)))
+}
+
+// lockLookup takes the directory shared and name's lock; the returned func releases both.
+func (dir *baseDirNode) lockLookup(name string) func() {
+	dir.dirMutex.RLock()
+	nameLock := &dir.nameLocks[dir.nameLockIndex(name)]
+	nameLock.Lock()
+	return func() {
+		nameLock.Unlock()
+		dir.dirMutex.RUnlock()
+	}
 }
 
 func (dir *baseDirNode) lockChildrenMutex() {

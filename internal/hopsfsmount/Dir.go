@@ -82,16 +82,21 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 	return attrs.ConvertAttrToFuse(a)
 }
 
-// Responds on FUSE request to lookup the directory.
+// Responds on FUSE request to lookup the directory. Lookups of different names run at the
+// same time; the mount root with virtual directories keeps one at a time, since a lookup
+// there also updates the root's virtual entries.
 func (dir *DirINode) Lookup(ctx context.Context, name string) (fs.Node, error) {
-	dir.lockMutex()
-	defer dir.unlockMutex()
+	if dir.isRoot() && dir.FileSystem.HasVirtualDirectory() {
+		dir.lockMutex()
+		defer dir.unlockMutex()
+	} else {
+		defer dir.lockLookup(name)()
+	}
 
 	return dir.LookupInt(Lookup, name)
 }
 
-// LookupInt is the unlocked form of Lookup. Callers (Lookup itself, renameInt) must
-// already hold dir.dirMutex.
+// LookupInt is the unlocked form of Lookup. Its caller holds dir.dirMutex, or lockLookup of name.
 func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 	if dir.isRoot() && dir.FileSystem.HasVirtualDirectory() {
 		if node, handled, err := dir.FileSystem.lookupVirtualRoot(dir, opName, name); handled || err != nil {
