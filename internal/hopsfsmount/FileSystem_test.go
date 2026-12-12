@@ -198,11 +198,11 @@ func TestGetDFSConnectorUsesAFreeConnectorBeforeAddingOne(t *testing.T) {
 	free.EXPECT().TryReserve().Return(true).AnyTimes()
 	busy := NewMockHdfsAccessor(mockCtrl)
 	busy.EXPECT().TryReserve().Return(false).AnyTimes()
-	fs, err := NewFileSystem([]HdfsAccessor{free, busy}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(&MockClock{}), &MockClock{},
+	fs, err := NewFileSystem([]HdfsAccessor{busy, free}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(&MockClock{}), &MockClock{},
 		WithExtraConnectors(20, func() (HdfsAccessor, error) { t.Error("added a connector while one was free"); return busy, nil }))
 	assert.Nil(t, err)
 
-	// Each request comes to the busy connector first in the round robin.
+	// Each request comes to the busy connector first.
 	assert.Same(t, free, fs.getDFSConnector())
 	assert.Same(t, free, fs.getDFSConnector())
 	assert.Equal(t, 2, len(fs.HdfsAccessors))
@@ -280,19 +280,23 @@ func TestTryReserveRefusesAConnectorWhoseCallStartsMeanwhile(t *testing.T) {
 	assert.True(t, connector.TryReserve())
 }
 
-// Without extra connectors the selector is a round robin over the
-// connectors it has, waiting when all are busy.
-func TestGetDFSConnectorRoundRobinWithoutExtras(t *testing.T) {
+// The selector hands out the first free connector: the first one while it is
+// free, the second only while the first is in a call.
+func TestGetDFSConnectorTakesTheFirstFreeConnector(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
+	var firstBusy atomic.Bool
 	first := NewMockHdfsAccessor(mockCtrl)
-	first.EXPECT().TryReserve().Return(true).AnyTimes()
+	first.EXPECT().TryReserve().DoAndReturn(func() bool { return !firstBusy.Load() }).AnyTimes()
 	second := NewMockHdfsAccessor(mockCtrl)
 	second.EXPECT().TryReserve().Return(true).AnyTimes()
 	fs, err := NewFileSystem([]HdfsAccessor{first, second}, "/", []string{"*"}, false, DelaySyncUntilClose, NewDefaultRetryPolicy(&MockClock{}), &MockClock{})
 	assert.Nil(t, err)
 
-	assert.Same(t, second, fs.getDFSConnector())
 	assert.Same(t, first, fs.getDFSConnector())
+	assert.Same(t, first, fs.getDFSConnector())
+	firstBusy.Store(true)
 	assert.Same(t, second, fs.getDFSConnector())
+	firstBusy.Store(false)
+	assert.Same(t, first, fs.getDFSConnector())
 	assert.Equal(t, 2, len(fs.HdfsAccessors))
 }

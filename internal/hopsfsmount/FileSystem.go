@@ -24,8 +24,7 @@ import (
 
 type FileSystem struct {
 	HdfsAccessors       []HdfsAccessor // Interface to access HDFS
-	hdfsAccessorsIndex  int            // Round-robin index over HdfsAccessors
-	hdfsAccessorsLock   sync.Mutex     // guards HdfsAccessors and hdfsAccessorsIndex
+	hdfsAccessorsLock   sync.Mutex     // guards HdfsAccessors
 	maxHdfsAccessors    int            // HdfsAccessors grows on demand up to this, when newHdfsAccessor is set
 	newHdfsAccessor     func() (HdfsAccessor, error)
 	SrcDir              string                   // Src directory that will mounted
@@ -230,23 +229,21 @@ const (
 	maxConnectorWait = 10 * time.Millisecond
 )
 
-// Returns a connector, round robin, reserved for the caller's next call (see
-// TryReserve). When every connector is in a call or reserved, one more is
-// added, up to the limit WithExtraConnectors set; at the limit the caller
-// waits for a connector to free. Call it where the call is made, as in
-// getDFSConnector().Stat(path): a reservation not taken up keeps other
-// requests off the connector until it lapses.
+// Returns the first free connector, reserved for the caller's next call (see
+// TryReserve). A connector dials the namenode at its first call, so calls one
+// at a time stay on the connector connected at start, and another one dials
+// only when that many calls are in flight at once. When every connector is in
+// a call or reserved, one more is added, up to the limit WithExtraConnectors
+// set; at the limit the caller waits for a connector to free. Call it where
+// the call is made, as in getDFSConnector().Stat(path): a reservation not
+// taken up keeps other requests off the connector until it lapses.
 func (filesystem *FileSystem) getDFSConnector() HdfsAccessor {
 	wait := minConnectorWait
 	for {
 		filesystem.hdfsAccessorsLock.Lock()
 		n := len(filesystem.HdfsAccessors)
-		start := filesystem.hdfsAccessorsIndex + 1
-		for i := 0; i < n; i++ {
-			index := (start + i) % n
-			if filesystem.HdfsAccessors[index].TryReserve() {
-				filesystem.hdfsAccessorsIndex = index
-				connector := filesystem.HdfsAccessors[index]
+		for _, connector := range filesystem.HdfsAccessors {
+			if connector.TryReserve() {
 				filesystem.hdfsAccessorsLock.Unlock()
 				return connector
 			}
@@ -257,7 +254,6 @@ func (filesystem *FileSystem) getDFSConnector() HdfsAccessor {
 				// Visible to other callers once the lock is released.
 				connector.TryReserve()
 				filesystem.HdfsAccessors = append(filesystem.HdfsAccessors, connector)
-				filesystem.hdfsAccessorsIndex = n
 				filesystem.hdfsAccessorsLock.Unlock()
 				logger.Info(fmt.Sprintf("All %d connectors are busy, added one: %d of at most %d", n, n+1, filesystem.maxHdfsAccessors), nil)
 				return connector
