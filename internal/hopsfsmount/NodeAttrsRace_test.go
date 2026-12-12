@@ -143,10 +143,10 @@ func TestListingAndTruncateOfAFileShareItsAttributes(t *testing.T) {
 			_, err := root.ReadDirAll(nil)
 			assert.Nil(t, err)
 		},
-		// A truncate of a staged file makes no backend call.
+		// A truncate of a staged file through its handle makes no backend call.
 		func() {
 			meet()
-			assert.Nil(t, file.Setattr(nil, &fuse.SetattrRequest{Valid: fuse.SetattrSize, Size: 2}, &fuse.SetattrResponse{}))
+			assert.Nil(t, file.Setattr(nil, &fuse.SetattrRequest{Valid: fuse.SetattrSize | fuse.SetattrHandle, Size: 2}, &fuse.SetattrResponse{}))
 		},
 	)
 	assert.Nil(t, handle.Release(nil, nil))
