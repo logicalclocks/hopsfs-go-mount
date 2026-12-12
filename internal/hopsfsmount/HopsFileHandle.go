@@ -21,6 +21,11 @@ type FileHandle struct {
 	tatalBytesRead    int64
 	totalBytesWritten int64
 	fhID              uint64 // file handle id. for debugging only
+	// The kernel still has to send this handle a FLUSH that will publish the file: true from the
+	// open of a handle that can write and from each write through it, until a FLUSH is served.
+	// A size change goes to every open handle, read-only and closed ones included, so it sets
+	// nothing here. Set before the handle is listed, then under the file's dataMutex.
+	owed bool
 }
 
 // Verify that *FileHandle implements necesary FUSE interfaces
@@ -124,6 +129,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
+	fh.owed = true
 
 	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: req.Offset}))
 	return nil
@@ -140,6 +146,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 func (fh *FileHandle) Flush(ctx context.Context, req *fuse.FlushRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
+	fh.owed = false
 	return fh.File.flushToDFS(Flush)
 }
 

@@ -383,7 +383,20 @@ func (file *FileINode) InvalidateMetadataCache() {
 func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 	logger.Debug("Setattr request received: ", logger.Fields{Operation: Setattr})
 
+	if req.Valid.Size() && !req.Valid.Handle() {
+		// truncate(2), or an open with O_TRUNC, whose OPEN came just before.
+		logger.Info("Truncate without a file handle", file.logInfo(logger.Fields{Operation: Setattr, Bytes: req.Size}))
+		if err := file.truncateWithoutHandle(ctx, int64(req.Size)); err != nil {
+			logger.Warn("Truncate without a file handle failed", file.logInfo(logger.Fields{Operation: Setattr, Bytes: req.Size, Error: err}))
+			return err
+		}
+		resp.Attr.Size = req.Size
+		file.updateAttrs(func(attrs *Attrs) { attrs.Size = req.Size })
+		return nil
+	}
+
 	if req.Valid.Size() {
+		logger.Info("Truncate on a file handle", file.logInfo(logger.Fields{Operation: Setattr, Bytes: req.Size}))
 		// Take a snapshot of handles and release lock before dispatching
 		// This avoids deadlock when handle methods call upgradeHandleForWriting()
 		file.lockFileHandles()
@@ -427,6 +440,51 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	}
 
 	return nil
+}
+
+// truncateWithoutHandle changes the file's size for a request that names no open handle. The
+// open handles may all be gone, closed with their RELEASE still to come, or read only, so the
+// change goes through a handle of the mount's own, which also keeps the staged copy open. It is
+// published here unless a handle that can write still gets a FLUSH: after an open with O_TRUNC
+// the writer's close publishes the file once, with its bytes; a truncate(2) of a file another
+// process holds open for writing reaches HopsFS at that process's close.
+// Lock order: fileMutex (2) alone, then dataMutex (3) → fileHandleMutex (1)
+func (file *FileINode) truncateWithoutHandle(ctx context.Context, size int64) error {
+	// Write-only: a truncate needs no read permission, and an open that can read is checked for it.
+	file.lockFile()
+	own, err := file.NewFileHandle(true, fuse.OpenWriteOnly)
+	file.unlockFile()
+	if err != nil {
+		return err
+	}
+	defer own.Release(ctx, nil)
+
+	file.lockData()
+	defer file.unlockData()
+	own.owed = false // the kernel does not know this handle and sends it no FLUSH
+	if err := file.upgradeHandleForWriting(own, Truncate); err != nil {
+		return err
+	}
+	if _, err := file.fileProxy.Truncate(size); err != nil {
+		return err
+	}
+	file.markDirty()
+	if file.writerOwesFlush() {
+		return nil
+	}
+	return file.flushToDFS(Setattr)
+}
+
+// Whether an open handle still gets a FLUSH that publishes the file. Caller holds dataMutex.
+func (file *FileINode) writerOwesFlush() bool {
+	file.lockFileHandles()
+	defer file.unlockFileHandles()
+	for _, handle := range file.activeHandles {
+		if handle.owed {
+			return true
+		}
+	}
+	return false
 }
 
 func (file *FileINode) Register() bool {
@@ -552,7 +610,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
-	fh := &FileHandle{File: file, fileFlags: flags, fhID: rand.Uint64()}
+	fh := &FileHandle{File: file, fileFlags: flags, fhID: rand.Uint64(), owed: !flags.IsReadOnly()}
 	operation := Create
 	if existsInDFS {
 		operation = Open
