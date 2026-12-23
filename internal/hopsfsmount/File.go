@@ -58,13 +58,13 @@ type FileINode struct {
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, and while an upload makes the file by its name
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
-	changedHere      atomic.Bool   // the staging copy has had writes of this mount
+	changedHere      atomic.Bool   // the staging copy has had writes of this mount since it was last known to be a version on HopsFS
 	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
 	flushes          int           // how many closes and fsyncs have begun (protected by dataMutex)
 	setMtime         *time.Time    // time a program set on a file with unflushed writes, stored after the upload (protected by dataMutex)
 	toldSize         atomic.Uint64 // the size the kernel was told last
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
-	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set while loading (no writer yet), then under dataMutex
+	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set under fileHandleMutex, but for a failed write, which holds dataMutex
 	trackedNode
 
 	// The file's name was deleted, or given to another file by a rename, through this mount. What
@@ -543,8 +543,14 @@ func (file *FileINode) flushAttempt(operation string) error {
 
 	// The server-assigned mtime is needed for cache validation on subsequent reads. Without a status
 	// the local copy is not kept.
-	file.loadedBase = file.statusAfterUpload(operation, w)
-	if landed := file.loadedBase; landed != nil {
+	landed := file.statusAfterUpload(operation, w)
+	file.lockFileHandles()
+	file.loadedBase = landed
+	if landed != nil {
+		file.changedHere.Store(false) // an open beside a reader can compare the copy with HopsFS again
+	}
+	file.unlockFileHandles()
+	if landed != nil {
 		file.updateAttrs(func(attrs *Attrs) {
 			attrs.Mtime = landed.Mtime
 			attrs.Size = landed.Size

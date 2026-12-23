@@ -748,3 +748,32 @@ func TestACloseDuringARenameOfItsFolder(t *testing.T) {
 		}
 	}
 }
+
+// A reader keeps the file open. A program here saves the file once and ends, and then another client
+// saves it. A later open here reads that version, and an append goes behind it.
+func TestASaveHereDoesNotHideTheNextOne(t *testing.T) {
+	setForTest(t, &CacheAttrsTimeDuration, time.Second)
+	withPageCache(t, func(t *testing.T, e *openEnv) {
+		appendHere := func(row string) {
+			f, err := os.OpenFile(e.local("log"), os.O_WRONLY|os.O_APPEND, 0)
+			require.NoError(t, err)
+			_, err = f.WriteString(row)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+		}
+		e.saveRemote("log", "row 0\n")
+		held, err := os.Open(e.local("log"))
+		require.NoError(t, err)
+		defer held.Close()
+		_, err = io.Copy(io.Discard, held)
+		require.NoError(t, err)
+		appendHere("row 1\n")
+		require.Equal(t, "row 0\nrow 1\n", e.readRemote("log"))
+
+		e.saveRemote("log", "row 0\nrow 1\nrow 2\n")
+		time.Sleep(CacheAttrsTimeDuration + 100*time.Millisecond)
+		assert.Equal(t, "row 0\nrow 1\nrow 2\n", e.readOnly("log"), "an open here reads")
+		appendHere("row 3\n")
+		assert.Equal(t, "row 0\nrow 1\nrow 2\nrow 3\n", e.readRemote("log"), "log on HopsFS")
+	})
+}
