@@ -534,6 +534,10 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 			defer file.nameMutex.Unlock()
 		}
 	}
+	if folder, ok := srcInode.(*DirINode); ok {
+		folder.moveMutex.Lock()
+		defer folder.moveMutex.Unlock()
+	}
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil && !srcParent.hasMoved(srcInode, oldPath, newPath) {
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err

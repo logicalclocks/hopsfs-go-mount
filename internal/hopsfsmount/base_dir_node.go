@@ -23,6 +23,7 @@ type baseDirNode struct {
 	changing      map[string]bool      // names that a delete or a rename on its way to HopsFS takes or gives: see startChange
 	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache/changing
 	dirMutex      sync.Mutex           // One read or write operation on a directory at a time
+	moveMutex     sync.RWMutex         // held while this mount renames the directory, and for reading while an upload makes a file below it: see holdPath
 	writeAccess   passedCheck
 	trackedNode
 }

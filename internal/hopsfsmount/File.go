@@ -37,6 +37,7 @@ import (
 //   - fileMutex (2) → fileHandleMutex (1)
 //   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder, keepName)
 //   - dataMutex (3), or a directory's dirMutex → nameMutex → a directory's childrenMutex
+//   - nameMutex → the moveMutex of the directories above the file, from the file up (holdPath)
 //   - any lock, a directory's included → attrMu (0)
 //   - Any lock alone
 //
@@ -415,14 +416,35 @@ func (file *FileINode) statusAfterUpload(operation string, w HdfsWriter) *Attrs 
 	return &landed
 }
 
+// holdPath keeps the directories above the file where they are until release is called: a rename of one
+// here waits. HopsFS can hold a call back while a directory in its path is renamed, and then that path is
+// gone or another file's. It goes up from the file, as a directory that is held keeps its parent.
+// Caller holds nameMutex.
+func (file *FileINode) holdPath() (release func()) {
+	var held []*baseDirNode
+	_, parent := file.nameAndParent()
+	for dir := baseOf(parent); dir != nil; dir = baseOf(parent) {
+		dir.moveMutex.RLock()
+		held = append(held, dir)
+		_, parent = dir.nameAndParent()
+	}
+	return func() {
+		for _, dir := range held {
+			dir.moveMutex.RUnlock()
+		}
+	}
+}
+
 // createForUpload makes the file over the old one, in one call, so that no other client finds the name
-// missing. No delete or rename here runs in between: the name would be another file's.
+// missing. No delete or rename here runs in between, of the file or of a directory above it: the name
+// would be another file's.
 func (file *FileINode) createForUpload(operation string) (HdfsWriter, error) {
 	file.nameMutex.Lock()
 	defer file.nameMutex.Unlock()
 	if file.unlinked.Load() {
 		return nil, syscall.ENOENT
 	}
+	defer file.holdPath()()
 	absPath, cached := file.AbsolutePath(), file.attrs()
 	w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, cached.Mode, true, cached.DFSGroupName)
 	if err != syscall.EPERM {

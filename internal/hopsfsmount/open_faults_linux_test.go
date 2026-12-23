@@ -682,3 +682,69 @@ func TestARefusedCloseLeavesTheOtherOpenFiles(t *testing.T) {
 		assert.Empty(e.t, e.onHopsFS("b"))
 	})
 }
+
+func (e *nodeEnv) lookupIn(folder, name string) *FileINode {
+	dir, err := e.root.Lookup(ctx, folder)
+	require.NoError(e.t, err)
+	node, err := dir.(*DirINode).Lookup(ctx, name)
+	require.NoError(e.t, err)
+	return node.(*FileINode)
+}
+
+// The folder of an open file is renamed, or swapped with another one, while the close makes the file on
+// HopsFS by its path. The save goes with its folder, and the other folder's file stays.
+func TestACloseDuringARenameOfItsFolder(t *testing.T) {
+	for _, swapped := range []bool{false, true} {
+		for _, at := range []string{"before the create", "during the rename"} {
+			t.Run(fmt.Sprintf("%s, swapped=%v", at, swapped), func(t *testing.T) {
+				withNodes(t, true, func(e *nodeEnv, size int) {
+					hooks := e.uploadHooks()
+					changed, next := strings.Repeat("n", size), strings.Repeat("s", size)
+					require.NoError(e.t, e.ext.Mkdir(path.Join(e.dir, "live"), 0755))
+					require.NoError(e.t, e.ext.Mkdir(path.Join(e.dir, "new"), 0755))
+					e.put("live/f", strings.Repeat("o", size))
+					e.put("new/f", next)
+					e.lookupIn("new", "f")
+					h, err := e.open(e.lookupIn("live", "f"), fuse.OpenReadWrite)
+					require.NoError(e.t, err)
+					require.NoError(e.t, e.write(h, changed))
+
+					move := func() error {
+						err := e.root.Rename(ctx, &fuse.RenameRequest{OldName: "live", NewName: "old"}, e.root)
+						if err == nil && swapped {
+							err = e.root.Rename(ctx, &fuse.RenameRequest{OldName: "new", NewName: "live"}, e.root)
+						}
+						return err
+					}
+					moved, flushed := make(chan error, 1), make(chan error, 1)
+					if at == "before the create" {
+						hook := func() {
+							done := make(chan bool)
+							go func() { moved <- move(); close(done) }()
+							select {
+							case <-done:
+							case <-time.After(3 * time.Second): // it waits for the create
+							}
+						}
+						hooks.beforeCreate.Store(&hook)
+						flushed <- h.Flush(ctx, &fuse.FlushRequest{})
+					} else {
+						hook := func() { // HopsFS has renamed the folder and the mount does not know it yet
+							go func() { flushed <- h.Flush(ctx, &fuse.FlushRequest{}) }()
+							time.Sleep(time.Second)
+						}
+						e.acc.afterRename.Store(&hook)
+						moved <- move()
+					}
+					assert.NoError(e.t, <-flushed, "the close")
+					require.NoError(e.t, <-moved)
+					require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+					same(e.t, changed, e.onHopsFS("old/f"), "old/f on HopsFS")
+					if swapped {
+						same(e.t, next, e.onHopsFS("live/f"), "live/f on HopsFS")
+					}
+				})
+			})
+		}
+	}
+}
