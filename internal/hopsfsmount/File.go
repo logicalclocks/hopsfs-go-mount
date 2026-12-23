@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,7 +53,10 @@ type FileINode struct {
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
+	setMtime         *time.Time    // time a program set on a file with unflushed writes, stored after the upload (protected by dataMutex)
+	toldSize         atomic.Uint64 // the size the kernel was told last
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
+	loadedBase       *Attrs        // HopsFS status the staged content was loaded from, or landed as; set while loading (no writer yet), then under dataMutex
 	trackedNode
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
@@ -91,9 +95,9 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 		}
 		file.updateAttrs(func(attrs *Attrs) {
 			attrs.Size = uint64(fileInfo.Size())
-			attrs.Mtime = fileInfo.ModTime()
 		})
 		attrs := file.attrs()
+		file.toldSize.Store(attrs.Size)
 		return attrs.ConvertAttrToFuse(a)
 	}
 	file.unlockFileHandles()
@@ -114,6 +118,7 @@ func (file *FileINode) Attr(ctx context.Context, a *fuse.Attr) error {
 		logger.Info("Stat successful. Returning from Cache ", logger.Fields{Operation: GetattrFile, Path: file.AbsolutePath(), FileSize: cached.Size, IsDir: cached.Mode.IsDir(), IsRegular: cached.Mode.IsRegular()})
 	}
 	attrs := file.attrs()
+	file.toldSize.Store(attrs.Size)
 	return attrs.ConvertAttrToFuse(a)
 }
 
@@ -133,6 +138,11 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 	// if page cache is not enabled then read directly from HopsFS
 	if !EnablePageCache {
 		resp.Flags = fuse.OpenDirectIO
+	} else if size := file.attrs().Size; size != file.toldSize.Load() && file.FileSystem.invalidateAttr != nil {
+		// The kernel cuts a read at the size it knows, and another client has changed the file since.
+		if err := file.FileSystem.invalidateAttr(file); err != nil && err != fuse.ErrNotCached {
+			logger.Warn("Failed to tell the kernel a file's new size", logger.Fields{Operation: Open, Path: file.AbsolutePath(), FileSize: size, Error: err})
+		}
 	}
 
 	resp.Handle = fuse.HandleID(handle.fhID)
@@ -141,10 +151,10 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 	return handle, nil
 }
 
-// Unregisters an opened file handle
+// Unregisters an opened file handle, and reports whether it was the last one, whose close drops the staging copy
 // Lock order: fileHandleMutex (1) alone
 // Called from Release which holds dataMutex (3), so order is: dataMutex (3) → fileHandleMutex (1)
-func (file *FileINode) RemoveHandle(handle *FileHandle) {
+func (file *FileINode) RemoveHandle(handle *FileHandle) bool {
 	file.lockFileHandles()
 	defer file.unlockFileHandles()
 
@@ -158,9 +168,10 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 	//close the staging file if it is the last handle
 	if len(file.activeHandles) == 0 {
 		file.closeStaging()
-	} else {
-		logger.Trace("Staging file is not closed.", file.logInfo(logger.Fields{Operation: Close}))
+		return true
 	}
+	logger.Trace("Staging file is not closed.", file.logInfo(logger.Fields{Operation: Close}))
+	return false
 }
 
 // close staging file
@@ -170,12 +181,13 @@ func (file *FileINode) RemoveHandle(handle *FileHandle) {
 func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
-		// If caching is enabled and this is a LocalRWFileProxy, add to cache
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil {
+		// If caching is enabled and this is a LocalRWFileProxy, add to cache, as the version that the copy
+		// is of. The node may have a later one by now: a listing gives it what another client saved.
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.isDirty && file.loadedBase != nil {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
-				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.attrs().Mtime)
+				StagingCache.Put(file.AbsolutePath(), lrwfp.localFile, stat.Size(), file.loadedBase.Mtime, file.loadedBase.FileID)
 				cached = true
 			}
 		}
@@ -188,7 +200,7 @@ func (file *FileINode) closeStaging() {
 		}
 		file.fileProxy = nil
 		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
-		// isDirty should only be cleared by successful flush (which holds dataMutex)
+		// A successful flush clears it, and Release does once the last handle is gone (both hold dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
 	}
 }
@@ -197,6 +209,9 @@ func (file *FileINode) closeStaging() {
 // Must be called with dataMutex held
 func (file *FileINode) markDirty() {
 	file.isDirty = true
+	file.setMtime = nil
+	now := file.FileSystem.Clock.Now()
+	file.updateAttrs(func(attrs *Attrs) { attrs.Mtime = now })
 }
 
 // Flushes file to DFS if dirty
@@ -214,6 +229,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 				logger.Error("Failed to close pending DFS writer during flush", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 				return err
 			}
+			file.storeSetMtime(operation)
 		}
 		logger.Info("Upload to DFS. Ignoring request as no data has changed", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
@@ -242,6 +258,18 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		logger.Warn("Failed to copy file to DFS", file.logInfo(logger.Fields{Operation: operation}))
 	}
+}
+
+// storeSetMtime gives the file in HopsFS the time a program set while its writes were still local.
+// Must be called with dataMutex held
+func (file *FileINode) storeSetMtime(operation string) {
+	if file.setMtime == nil {
+		return
+	}
+	if err := file.FileSystem.getDFSConnector().Chtimes(file.AbsolutePath(), *file.setMtime); err != nil {
+		logger.Warn("Failed to set the file's time after upload", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+	}
+	file.setMtime = nil
 }
 
 // Single flush attempt to DFS
@@ -339,8 +367,11 @@ func (file *FileINode) flushAttempt(operation string) error {
 
 	file.updateAttrs(func(attrs *Attrs) { attrs.Size = written })
 
+	file.storeSetMtime(operation)
+
 	// Stat the file to get the server-assigned mtime after upload
 	// This is needed for cache validation on subsequent reads
+	file.loadedBase = nil
 	if StagingCache != nil {
 		upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
 		if err != nil {
@@ -349,7 +380,9 @@ func (file *FileINode) flushAttempt(operation string) error {
 			file.updateAttrs(func(attrs *Attrs) {
 				attrs.Mtime = upstreamInfo.Mtime
 				attrs.Size = upstreamInfo.Size
+				attrs.FileID = upstreamInfo.FileID
 			})
+			file.loadedBase = &upstreamInfo
 		}
 	}
 
@@ -404,7 +437,14 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 		return err_out
 	}
 
-	// For other setattr operations, use fileMutex to protect metadata
+	if err := file.setModeAndOwner(req, resp); err != nil {
+		return err
+	}
+	return file.setTimes(req, resp)
+}
+
+// Lock order: fileMutex (2) alone
+func (file *FileINode) setModeAndOwner(req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
 	file.lockFile()
 	defer file.unlockFile()
 
@@ -422,11 +462,22 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 		}
 	}
 
-	if err := UpdateTS(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
-		return err
-	}
-
 	return nil
+}
+
+// Lock order: dataMutex (3) alone
+func (file *FileINode) setTimes(req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	file.lockData()
+	defer file.unlockData()
+
+	if req.Valid.Mtime() && (file.isDirty || file.pendingDFSWriter != nil) {
+		// The close writes the file to HopsFS again: the time is set after that.
+		mtime := req.Mtime.Truncate(time.Second)
+		file.setMtime = &mtime
+		file.updateAttrs(func(attrs *Attrs) { attrs.Mtime = mtime })
+		return nil
+	}
+	return UpdateTS(&file.attrCache, file.FileSystem, file.AbsolutePath(), req, resp)
 }
 
 func (file *FileINode) Register() bool {
@@ -486,8 +537,9 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 
 		// Check if we have a valid cached staging file for this path
 		if StagingCache != nil {
-			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
+			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime, upstreamInfo.FileID); ok {
 				logger.Debug("Using cached staging file", file.logInfo(logger.Fields{Operation: operation}))
+				file.loadedBase = &upstreamInfo
 				return localFile, nil
 			}
 		}
@@ -505,6 +557,7 @@ func (file *FileINode) newStagingFile(operation string, download bool) (*os.File
 	}
 	// Unlink the file immediately - the handle remains valid but the file is not visible on disk.
 	os.Remove(stagingFile.Name())
+	file.loadedBase = nil
 
 	if download {
 		if err := file.downloadToStaging(stagingFile, operation); err != nil {
@@ -531,6 +584,12 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string)
 		return err
 	}
 	defer reader.Close()
+
+	// Taken before the bytes: a save in between makes the copy newer than its version, and it is loaded again.
+	if r, ok := reader.(interface{ Status() Attrs }); ok {
+		status := r.Status()
+		file.loadedBase = &status
+	}
 
 	nc, err := io.Copy(stagingFile, reader)
 	if err != nil {
@@ -593,6 +652,9 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 				}
 				if localFile != nil {
 					fh.File.fileProxy = &LocalRWFileProxy{localFile: localFile, file: file}
+					if info, err := localFile.Stat(); err == nil {
+						file.updateAttrs(func(attrs *Attrs) { attrs.Size = uint64(info.Size()) })
+					}
 				}
 			}
 
@@ -607,6 +669,15 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
+				if EnablePageCache {
+					// Open tells the kernel the size, where the page cache cuts reads at it. The client finds the
+					// blocks at the first read, so a status read now fits them better than the reader's own.
+					if a, err := file.FileSystem.getDFSConnector().Stat(absPath); err != nil {
+						logger.Warn("Failed to read a file's size at its open", fh.logInfo(logger.Fields{Operation: operation, Error: err}))
+					} else {
+						file.updateAttrs(func(attrs *Attrs) { attrs.Size, attrs.Mtime, attrs.FileID = a.Size, a.Mtime, a.FileID })
+					}
+				}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
 		}

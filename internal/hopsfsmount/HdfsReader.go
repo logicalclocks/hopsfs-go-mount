@@ -14,13 +14,20 @@ import (
 // Concurrency: not thread safe: at most on request at a time
 type HdfsReader struct {
 	BackendReader *hdfs.FileReader
+	status        Attrs
 }
 
 var _ ReadSeekCloser = (*HdfsReader)(nil) // ensure HdfsReader implements ReadSeekCloser
 
-// Creates new instance of HdfsReader
-func NewHdfsReader(backendReader *hdfs.FileReader) ReadSeekCloser {
-	return &HdfsReader{BackendReader: backendReader}
+// Creates new instance of HdfsReader. status is the file status the open of backendReader read.
+func NewHdfsReader(backendReader *hdfs.FileReader, status Attrs) ReadSeekCloser {
+	return &HdfsReader{BackendReader: backendReader, status: status}
+}
+
+// Status is the file status the namenode gave when the file was opened. The
+// bytes are read after it, so it never postdates them.
+func (hr *HdfsReader) Status() Attrs {
+	return hr.status
 }
 
 // Read a chunk of data

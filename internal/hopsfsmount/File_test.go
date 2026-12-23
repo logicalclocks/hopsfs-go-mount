@@ -116,7 +116,7 @@ func stageInCache(t *testing.T, path, content string, mtime time.Time) {
 	assert.Nil(t, err)
 	_, err = staged.WriteString(content)
 	assert.Nil(t, err)
-	StagingCache.Put(path, staged, int64(len(content)), mtime)
+	StagingCache.Put(path, staged, int64(len(content)), mtime, 0)
 }
 
 // newCachedFileTest gives a file system whose one file, /cached, is in the
