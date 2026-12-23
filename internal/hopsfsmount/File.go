@@ -419,19 +419,22 @@ func (file *FileINode) flushAttempt(operation string) error {
 		file.pendingDFSWriter = nil
 		logger.Info("Reusing pending DFS writer from file creation", file.logInfo(logger.Fields{Operation: operation}))
 	} else {
-		// Retry path or subsequent flush: delete the file and recreate.
-		// We cannot rely on the overwrite functionality of CreateFile API.
-		// For example if the file has permission set to 444 then we can not overwrite it.
-		err := file.FileSystem.getDFSConnector().Remove(file.AbsolutePath())
-		if err != nil {
-			// may be this is a retry and the file has already been deleted
-			// log error and continue
-			logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-		}
-
+		// Retry path or subsequent flush: make the file over the old one, in one call, so that no
+		// other client finds the name missing.
 		var createErr error
 		cached := file.attrs()
-		w, createErr = file.FileSystem.getDFSConnector().CreateFileWithGroup(file.AbsolutePath(), cached.Mode, true, cached.DFSGroupName)
+		create := func() {
+			w, createErr = file.FileSystem.getDFSConnector().CreateFileWithGroup(file.AbsolutePath(), cached.Mode, true, cached.DFSGroupName)
+		}
+		create()
+		if createErr == syscall.EPERM {
+			// HopsFS asks for write access to a file that it overwrites, which mode 444 does not give,
+			// and for a delete only to the folder.
+			if err := file.FileSystem.getDFSConnector().Remove(file.AbsolutePath()); err != nil {
+				logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+			}
+			create()
+		}
 		if createErr != nil {
 			logger.Error("Error creating file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: createErr}))
 			return createErr

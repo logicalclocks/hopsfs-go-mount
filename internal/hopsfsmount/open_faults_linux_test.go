@@ -334,6 +334,41 @@ func TestARefusedRenameLeavesTheOpenTarget(t *testing.T) {
 	})
 }
 
+// A save through the mount never takes the name away: another client that looks for the file in the
+// middle of it finds one.
+func TestASaveKeepsTheNameOnHopsFS(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		hooks := e.uploadHooks()
+		e.put("f", strings.Repeat("o", size))
+		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+		require.NoError(t, err)
+		require.NoError(t, e.write(h, "NEW"))
+		looked := false
+		hook := func() {
+			looked = true
+			_, err := e.ext.Stat(path.Join(e.dir, "f"))
+			assert.NoError(t, err, "f right before the mount makes it again")
+		}
+		hooks.beforeCreate.Store(&hook)
+		e.close(h)
+		require.True(t, looked)
+		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
+// The owner takes write access off a file that is open for writing. The close still lands.
+func TestTheCloseOfAFileMadeReadOnlyLands(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+		require.NoError(t, err)
+		require.NoError(t, e.write(h, "NEW"))
+		require.NoError(t, e.ext.Chmod(path.Join(e.dir, "f"), 0444))
+		e.close(h)
+		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
 // HopsFS refuses a delete plainly, and another client has saved the file before. The program that holds
 // the file open closes it, and its save lands: only a delete that HopsFS made may drop it.
 func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
@@ -350,4 +385,38 @@ func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
 		e.close(h)
 		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 	})
+}
+
+// Another client has the file open for writing, or was killed while it had. A save through the mount
+// lands at once, and does not wait for that client's lease.
+func TestASaveOverAFileThatAnotherClientHasOpen(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("killed=%v", killed), func(t *testing.T) {
+			withNodes(t, true, func(e *nodeEnv, size int) {
+				e.put("f", strings.Repeat("o", size))
+				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+				require.NoError(t, err)
+				require.NoError(t, e.write(h, "NEW"))
+
+				tls, err := testTLSEnabled()
+				require.NoError(t, err)
+				acc, err := NewHdfsAccessor(testNameNodeAddress(), WallClock{}, TLSConfig{TLS: tls, RootCABundle: RootCABundle, ClientCertificate: ClientCertificate, ClientKey: ClientKey})
+				require.NoError(t, err)
+				require.NoError(t, acc.EnsureConnected())
+				defer acc.Close()
+				w, err := acc.CreateFileWithGroup(path.Join(e.dir, "f"), 0644, true, "")
+				require.NoError(t, err)
+				_, err = w.Write([]byte(strings.Repeat("s", size)))
+				require.NoError(t, err)
+				if killed {
+					require.NoError(t, acc.Close()) // its connection ends, and HopsFS keeps its lease
+				}
+
+				start := time.Now()
+				e.close(h)
+				assert.Less(t, time.Since(start), 5*time.Second, "the close")
+				same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+			})
+		})
+	}
 }
