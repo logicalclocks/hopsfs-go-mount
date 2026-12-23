@@ -409,6 +409,12 @@ func unwrapAndTranslateError(err error) error {
 		return e
 	}
 
+	// The namenode refused the path's characters. Another try gets the same answer.
+	var remote hdfs.Error
+	if errors.As(e, &remote) && strings.Contains(remote.Message(), "latin1_general_cs collation") {
+		return syscall.EINVAL
+	}
+
 	logger.Warn(fmt.Sprintf("Unrecognized Error: %T %v. Returning: %v ", err, err, syscall.EIO), nil)
 	return syscall.EIO
 }
