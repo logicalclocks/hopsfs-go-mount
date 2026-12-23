@@ -385,6 +385,35 @@ func heldFile(t *testing.T, e *openEnv, change, look string) {
 	assert.True(t, want == string(b), "the program reads its own file again: %d bytes, first %.8q", len(b), b)
 }
 
+// Another client deletes files that a program here reads. More than a minute later the kernel asks for the
+// names again, and the first call by name finds them free.
+func TestTheNameOfAHeldFileIsFreeAfterItsDelete(t *testing.T) {
+	withoutStagingCopies(t, true, func(t *testing.T, e *openEnv) {
+		names := []string{"write", "append", "mkdir", "stat", "read"}
+		for _, name := range names {
+			e.writeRemote(name, "old bytes")
+			f, err := os.Open(e.local(name))
+			require.NoError(t, err)
+			defer f.Close()
+			require.NoError(t, e.ext.Remove(e.remote(name)))
+		}
+		time.Sleep(63 * time.Second)
+		e.writeLocal("write", "new")
+		assert.Equal(t, "new", e.readRemote("write"))
+		f, err := os.OpenFile(e.local("append"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0644)
+		require.NoError(t, err)
+		_, err = f.WriteString("row")
+		assert.NoError(t, err)
+		require.NoError(t, f.Close())
+		assert.Equal(t, "row", e.readRemote("append"))
+		assert.NoError(t, os.Mkdir(e.local("mkdir"), 0755))
+		_, err = os.Stat(e.local("stat"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.ReadFile(e.local("read"))
+		assert.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
 func TestAFirstUseAfterTheNameIsAnotherFiles(t *testing.T) {
 	for _, pageCache := range []bool{false, true} {
 		for _, change := range []string{"deleted", "replaced", "renamed away", "folder renamed"} {

@@ -21,6 +21,7 @@ type attrCache struct {
 	attr         Attrs
 	parentPather Pather // nil for the mount root
 	held         uint64 // HopsFS' id of the file that an open reader keeps, 0 for none: see takeStatus
+	left         bool   // the node was taken out of its folder, as its name was gone or another file's
 }
 
 func (c *attrCache) attrs() Attrs {
@@ -34,6 +35,24 @@ func (c *attrCache) letGo() {
 	c.attrMu.Lock()
 	defer c.attrMu.Unlock()
 	c.held = 0
+}
+
+func (c *attrCache) isHeld() bool {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	return c.held != 0
+}
+
+func (c *attrCache) setLeft(left bool) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	c.left = left
+}
+
+func (c *attrCache) hasLeft() bool {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	return c.left
 }
 
 // opened sets what an open found: another file than the kernel looked up when other is set, and one
@@ -64,11 +83,13 @@ func (c *attrCache) keepsHeld(expires time.Time) bool {
 
 // takeStatus sets the attributes to what HopsFS says of the file under the node's name, which keeps
 // its Name. When a reader holds another file, the node keeps that one's: the kernel would cut or pad
-// the reads at the new file's size. It reports whether the status was taken.
+// the reads at the new file's size. It reports whether the status was taken. After one that was not,
+// the node's own next stat asks HopsFS.
 func (c *attrCache) takeStatus(a Attrs) bool {
 	c.attrMu.Lock()
 	defer c.attrMu.Unlock()
 	if c.held != 0 && a.FileID != 0 && c.held != a.FileID {
+		c.attr.Expires = time.Time{}
 		return false
 	}
 	a.Name = c.attr.Name
@@ -108,4 +129,5 @@ func (c *attrCache) move(parent Pather, name string) {
 	defer c.attrMu.Unlock()
 	c.parentPather = parent
 	c.attr.Name = name
+	c.left = false
 }

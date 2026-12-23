@@ -30,15 +30,22 @@ import (
 // hookedAccessor runs beforeOpen once, right before the next open on HopsFS: the mount has
 // already chosen the path. It runs afterRename once, when HopsFS has made a rename and the mount
 // does not know it yet, and afterList once, when HopsFS has answered a listing and the mount has not
-// used the answer yet. stats counts the calls for a status.
+// used the answer yet. It runs afterOpen once, right after an open, and beforeStat once in place of
+// the next status: an error of it is the answer. stats counts the calls for a status.
 type hookedAccessor struct {
 	HdfsAccessor
-	beforeOpen, afterRename, afterList atomic.Pointer[func()]
-	stats                              atomic.Int32
+	beforeOpen, afterOpen, afterRename, afterList atomic.Pointer[func()]
+	beforeStat                                    atomic.Pointer[func() error]
+	stats                                         atomic.Int32
 }
 
 func (h *hookedAccessor) Stat(p string) (Attrs, error) {
 	h.stats.Add(1)
+	if hook := h.beforeStat.Swap(nil); hook != nil {
+		if err := (*hook)(); err != nil {
+			return Attrs{}, err
+		}
+	}
 	return h.HdfsAccessor.Stat(p)
 }
 
@@ -62,7 +69,11 @@ func (h *hookedAccessor) OpenRead(p string) (ReadSeekCloser, error) {
 	if hook := h.beforeOpen.Swap(nil); hook != nil {
 		(*hook)()
 	}
-	return h.HdfsAccessor.OpenRead(p)
+	reader, err := h.HdfsAccessor.OpenRead(p)
+	if hook := h.afterOpen.Swap(nil); hook != nil && err == nil {
+		(*hook)()
+	}
+	return reader, err
 }
 
 type nodeEnv struct {
@@ -340,6 +351,203 @@ func TestAListingOlderThanTheOpenKeepsTheFilesNode(t *testing.T) {
 			})
 		})
 	}
+}
+
+// writtenThenGone ends a case: the program has written to the file, which is deleted or replaced here
+// before the close. The close brings nothing back.
+func (e *nodeEnv) writtenThenGone(h *FileHandle, change string) {
+	if change == "deleted" {
+		require.NoError(e.t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+	} else {
+		e.put("g", "content of g")
+		e.rename("g", "f")
+	}
+	e.close(h)
+	if change == "deleted" {
+		_, err := e.ext.Stat(path.Join(e.dir, "f"))
+		assert.ErrorIs(e.t, err, os.ErrNotExist, "f on HopsFS")
+	} else {
+		same(e.t, "content of g", e.onHopsFS("f"), "f on HopsFS")
+	}
+}
+
+// One status of a file fails while a program has it open. That tells nothing about its name.
+func TestAFailedStatKeepsTheFilesNode(t *testing.T) {
+	for _, change := range []string{"deleted", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				e.put("f", strings.Repeat("o", size))
+				file := e.lookup("f")
+				h, err := e.open(file, fuse.OpenReadWrite)
+				require.NoError(t, err)
+				refuse := func() error { return syscall.EPERM }
+				e.acc.beforeStat.Store(&refuse)
+				_, err = e.stat(file)
+				require.Equal(t, syscall.EPERM, err)
+				require.NoError(t, e.write(h, "new"))
+				e.writtenThenGone(h, change)
+			})
+		})
+	}
+}
+
+// A status is on its way to HopsFS when the program's first write starts. Another client saves over the
+// file while the write copies it, so the status is of the new file.
+func TestAStatDuringTheFirstWriteKeepsTheFilesNode(t *testing.T) {
+	for _, change := range []string{"deleted", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				if size > 4096 {
+					e.t.Skip("the save deletes the old blocks, and the datanodes may drop them before the copy has read them")
+				}
+				e.put("f", strings.Repeat("o", size))
+				file := e.lookup("f")
+				h, err := e.open(file, fuse.OpenReadWrite)
+				require.NoError(t, err)
+				asked, copying, answered := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				late := func() error { close(asked); <-copying; return nil }
+				e.acc.beforeStat.Store(&late)
+				var told uint64
+				go func() { told, _ = e.stat(file); close(answered) }()
+				<-asked
+				save := func() {
+					e.put("f", strings.Repeat("s", size+1000))
+					close(copying)
+					select {
+					case <-answered:
+					case <-time.After(time.Second): // it waits for this write
+					}
+				}
+				e.acc.afterOpen.Store(&save)
+				require.NoError(t, e.write(h, "new"))
+				<-answered
+				assert.EqualValues(t, size, told, "the size of the program's file")
+				e.writtenThenGone(h, change)
+			})
+		})
+	}
+}
+
+// A reader's file is replaced by another client, and the kernel cannot forget the name yet. After the
+// reader's close the mount still gets an open of the old node for writing, and has the kernel look again.
+func TestAnOpenOfANodeThatLeftItsFolder(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadOnly)
+		require.NoError(t, err)
+		e.put("f", strings.Repeat("s", size+1))
+		_, err = e.stat(file)
+		require.NoError(t, err)
+		e.close(h)
+		now, err := e.stat(file)
+		require.NoError(t, err)
+		require.EqualValues(t, size+1, now)
+		_, err = e.open(file, fuse.OpenReadWrite)
+		require.Equal(t, syscall.ESTALE, err)
+		again := e.lookup("f")
+		require.False(t, again == file)
+		h, err = e.open(again, fuse.OpenReadWrite)
+		require.NoError(t, err)
+		require.NoError(t, e.write(h, "new"))
+		e.writtenThenGone(h, "deleted")
+	})
+}
+
+// The folder of an open file gets another name here while a status of the file is on its way, so HopsFS
+// finds nothing under the old path. The program's file is there all the same, and takes its write.
+func TestAStatDuringARenameOfTheFolder(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		require.NoError(t, e.ext.Mkdir(path.Join(e.dir, "d"), 0755))
+		e.put("d/f", strings.Repeat("o", size))
+		node, err := e.root.Lookup(ctx, "d")
+		require.NoError(t, err)
+		dir := node.(*DirINode)
+		node, err = dir.Lookup(ctx, "f")
+		require.NoError(t, err)
+		file := node.(*FileINode)
+		require.True(t, file.Register()) // as the kernel does: a node that it does not hold is dropped
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(t, err)
+		move := func() error {
+			return e.root.Rename(ctx, &fuse.RenameRequest{OldName: "d", NewName: "away"}, e.root)
+		}
+		e.acc.beforeStat.Store(&move)
+		held, err := e.stat(file)
+		require.NoError(t, err)
+		assert.EqualValues(t, size, held)
+		require.NoError(t, e.write(h, "new"))
+		require.NoError(t, dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+		e.close(h)
+		_, err = e.ext.Stat(path.Join(e.dir, "away/f"))
+		assert.ErrorIs(t, err, os.ErrNotExist, "f on HopsFS")
+	})
+}
+
+// A program holds a file that another client changes. The first lookup of the name gives what HopsFS has,
+// also after a listing, whose attributes live longer than a status.
+func TestALookupOfAHeldFilesName(t *testing.T) {
+	for _, change := range []string{"deleted", "saved over", "saved over and listed"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				e.put("f", strings.Repeat("o", size))
+				if change == "saved over and listed" {
+					_, err := e.root.ReadDirAll(ctx)
+					require.NoError(t, err)
+				}
+				file := e.lookup("f")
+				h, err := e.open(file, fuse.OpenReadOnly)
+				require.NoError(t, err)
+				if change == "deleted" {
+					require.NoError(t, e.ext.Remove(path.Join(e.dir, "f")))
+				} else {
+					e.put("f", strings.Repeat("s", size+1))
+				}
+				if change == "saved over and listed" {
+					_, err := e.root.ReadDirAll(ctx)
+					require.NoError(t, err)
+				} else {
+					file.InvalidateMetadataCache()
+				}
+				node, err := e.root.Lookup(ctx, "f")
+				if change == "deleted" {
+					assert.Equal(t, syscall.ENOENT, err)
+				} else {
+					require.NoError(t, err)
+					var a fuse.Attr
+					require.NoError(t, node.Attr(ctx, &a))
+					assert.EqualValues(t, size+1, a.Size)
+				}
+				same(t, strings.Repeat("o", size), e.read(h, size+1), "the program reads")
+				e.close(h)
+			})
+		})
+	}
+}
+
+// A lookup holds the folder. So it does not wait for a held file that is busy, such as with the copy for
+// its first write, which takes long for a large file.
+func TestALookupDoesNotWaitForABusyFile(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(t, err)
+		looked := make(chan error, 1)
+		copying := func() {
+			file.InvalidateMetadataCache()
+			go func() { _, err := e.root.Lookup(ctx, "f"); looked <- err }()
+			select {
+			case err := <-looked:
+				assert.NoError(t, err)
+			case <-time.After(20 * time.Second):
+				assert.Fail(t, "the lookup waits for the copy")
+			}
+		}
+		e.acc.afterOpen.Store(&copying)
+		require.NoError(t, e.write(h, "new"))
+		e.close(h)
+	})
 }
 
 // Another client saves over a file that a program reads, and the program asks for its size at each

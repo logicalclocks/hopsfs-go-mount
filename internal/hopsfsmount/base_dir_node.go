@@ -99,11 +99,36 @@ func (dir *baseDirNode) removeChildIfSame(name string, node fs.Node) bool {
 
 // removeAndRetire is removeChildIfSame for a node whose name is no longer its own.
 func (dir *baseDirNode) removeAndRetire(name string, node fs.Node) bool {
-	removed := dir.removeChildIfSame(name, node)
-	if tn := trackedOf(node); removed && tn != nil {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if dir.children[name] != node {
+		return false
+	}
+	dir.deleteChildLocked(name)
+	if file, ok := node.(*FileINode); ok {
+		file.setLeft(true)
+	}
+	if tn := trackedOf(node); tn != nil {
 		dir.FileSystem.tracker.retire(tn)
 	}
-	return removed
+	return true
+}
+
+// putBack files node under name again, unless another node has the name.
+func (dir *baseDirNode) putBack(name string, node *FileINode) bool {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if other, ok := dir.children[name]; ok && other != fs.Node(node) {
+		return false
+	}
+	if dir.children == nil {
+		dir.children = make(map[string]fs.Node)
+	}
+	dir.children[name] = node
+	node.setLeft(false)
+	return true
 }
 
 func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
@@ -118,8 +143,8 @@ func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 // right type.
 //
 // attrs can be older than an open of the file: the listing or lookup was answered
-// before it. So a file that a reader holds stays under its name, whatever attrs
-// says, and its own next stat decides (refreshAttrsFromParent).
+// before it. So a file that a reader holds stays under its name, also when a listing
+// has a directory there, and its own next stat decides (refreshAttrsFromParent).
 //
 // listed marks a call from a directory listing, whose entries the kernel has
 // not asked for. A node it creates is unreferenced, and when the mount already
@@ -138,7 +163,7 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 				return node
 			}
 		case *FileINode:
-			if !isDir && !n.is(nodeDead) {
+			if (!isDir || listed && n.isHeld()) && !n.is(nodeDead) {
 				n.takeStatus(attrs)
 				return node
 			}
@@ -269,14 +294,18 @@ func (dir *baseDirNode) lookUpAgain(parent Pather, name string) {
 // of the map so that the next lookup makes the right node.
 //
 // A file that a reader holds keeps its attributes when its name is gone or is
-// another file's, and leaves the map. A file's Attr and Open exclude each other,
-// so this answer is not older than the open.
+// another file's, and leaves the map. Any other error tells nothing about its name,
+// and changes nothing. Callers hold the file's fileMutex, as its Open does, so the
+// answer is not older than the open. It is used under fileHandleMutex, which the
+// first write holds while it copies the file: the node leaves before the copy, or
+// the file has its local copy and the answer is dropped. wait is false for a caller
+// that must not wait for such a copy: then a busy file stays as it is.
 //
 // The stat runs beside renames, so its answer can be about a path that a
 // rename of self or of a directory above it is changing. Writing neither the
 // name nor an absent entry keeps the cost of such an answer to that one
 // request's error, or attributes that expire with the cache.
-func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) error {
+func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string, wait bool) error {
 	name, parent := cache.nameAndParent()
 	dir := baseOf(parent)
 	if dir == nil {
@@ -285,8 +314,22 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 	// parent's own AbsolutePath: a virtual directory answers with its backend path.
 	backendPath := path.Join(parent.AbsolutePath(), name)
 	a, err := dir.FileSystem.getDFSConnector().Stat(backendPath)
+	if file, ok := self.(*FileINode); ok {
+		if wait {
+			file.lockFileHandles()
+		} else if !file.fileHandleMutex.TryLock() {
+			return nil
+		}
+		defer file.unlockFileHandles()
+		if _, local := file.fileProxy.(*LocalRWFileProxy); local {
+			return nil
+		}
+	}
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: backendPath, Error: err})
+		if err != syscall.ENOENT && cache.isHeld() {
+			return err
+		}
 		// A rename of self can have filed another node under name since,
 		// which this answer is not about.
 		removed := dir.removeAndRetire(name, self)

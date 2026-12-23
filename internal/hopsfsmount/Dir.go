@@ -68,7 +68,7 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 		if dir.isRoot() {
 			err = dir.refreshRootAttrs()
 		} else {
-			err = refreshAttrsFromParent(&dir.attrCache, dir, GetattrDir)
+			err = refreshAttrsFromParent(&dir.attrCache, dir, GetattrDir, true)
 		}
 		if err != nil {
 			return err
@@ -104,7 +104,15 @@ func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 	}
 
 	if node := dir.getChildInode(opName, name); node != nil {
-		return node, nil
+		// While a reader holds the file, another client may have deleted it, or saved over it.
+		if file, ok := node.(*FileINode); ok {
+			if err := file.refreshHeld(opName); err != nil {
+				return nil, err
+			}
+		}
+		if dir.hasChild(name, node) {
+			return node, nil
+		}
 	}
 
 	// Check negative cache before hitting the backend.
