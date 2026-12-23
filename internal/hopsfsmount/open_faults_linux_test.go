@@ -123,20 +123,20 @@ func TestALateCloseDoesNotFillTheNextFile(t *testing.T) {
 	withNodes(t, true, func(e *nodeEnv, size int) {
 		hooks := e.uploadHooks()
 		h := e.create("f")
-		require.NoError(t, e.write(h, strings.Repeat("o", size)))
+		require.NoError(e.t, e.write(h, strings.Repeat("o", size)))
 		var next *FileHandle
 		hook := func() { // the delete waits for the close first, and then goes on
-			require.NoError(t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+			require.NoError(e.t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
 			next = e.create("f")
 		}
 		hooks.beforeComplete.Store(&hook)
-		assert.NoError(t, h.Flush(ctx, &fuse.FlushRequest{}), "the close of a deleted file")
-		require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
+		assert.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}), "the close of a deleted file")
+		require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
 		fi, err := e.ext.Stat(path.Join(e.dir, "f"))
-		require.NoError(t, err)
-		assert.Zero(t, fi.Size(), "the next file, which nobody has written yet")
+		require.NoError(e.t, err)
+		assert.Zero(e.t, fi.Size(), "the next file, which nobody has written yet")
 		e.close(next)
-		assert.Empty(t, e.onHopsFS("f"))
+		assert.Empty(e.t, e.onHopsFS("f"))
 	})
 }
 
@@ -149,23 +149,23 @@ func TestAnUploadIsNotTakenForAnotherClientsFile(t *testing.T) {
 			withNodes(t, true, func(e *nodeEnv, size int) {
 				ours, theirs := strings.Repeat("1", size), strings.Repeat("2", size)
 				h := e.create("state")
-				require.NoError(t, e.write(h, ours))
+				require.NoError(e.t, e.write(h, ours))
 				if timeSet {
 					set := &fuse.SetattrRequest{Valid: fuse.SetattrMtime, Mtime: time.Unix(1e9, 0)}
-					require.NoError(t, h.File.Setattr(ctx, set, &fuse.SetattrResponse{}))
+					require.NoError(e.t, h.File.Setattr(ctx, set, &fuse.SetattrResponse{}))
 				}
-				require.NoError(t, e.ext.Rename(path.Join(e.dir, "state"), path.Join(e.dir, "state.1")))
+				require.NoError(e.t, e.ext.Rename(path.Join(e.dir, "state"), path.Join(e.dir, "state.1")))
 				e.put("state", theirs)
 				before, err := e.ext.Stat(path.Join(e.dir, "state"))
-				require.NoError(t, err)
+				require.NoError(e.t, err)
 				e.close(h)
-				same(t, ours, e.onHopsFS("state.1"), "state.1 on HopsFS")
+				same(e.t, ours, e.onHopsFS("state.1"), "state.1 on HopsFS")
 				after, err := e.ext.Stat(path.Join(e.dir, "state"))
-				require.NoError(t, err)
-				assert.Equal(t, before.ModTime(), after.ModTime(), "the time of the other client's file")
+				require.NoError(e.t, err)
+				assert.Equal(e.t, before.ModTime(), after.ModTime(), "the time of the other client's file")
 				r, err := e.open(e.lookup("state"), fuse.OpenReadOnly)
-				require.NoError(t, err)
-				same(t, theirs, e.read(r, size), "a read of state here")
+				require.NoError(e.t, err)
+				same(e.t, theirs, e.read(r, size), "a read of state here")
 				e.close(r)
 			})
 		})
@@ -185,8 +185,8 @@ func TestARenameDuringACloseMovesTheNewBytes(t *testing.T) {
 				changed := strings.Repeat("n", size)
 				e.put("f", strings.Repeat("o", size))
 				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-				require.NoError(t, err)
-				require.NoError(t, e.write(h, changed))
+				require.NoError(e.t, err)
+				require.NoError(e.t, e.write(h, changed))
 
 				onHopsFS, closed, renamed := make(chan bool), make(chan bool), make(chan error, 1)
 				after := func() { // HopsFS has renamed the file and the mount does not know it yet
@@ -212,12 +212,12 @@ func TestARenameDuringACloseMovesTheNewBytes(t *testing.T) {
 				} else {
 					hooks.beforeComplete.Store(&hook)
 				}
-				assert.NoError(t, h.Flush(ctx, &fuse.FlushRequest{}))
+				assert.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}))
 				close(closed)
-				require.NoError(t, <-renamed)
-				require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
-				assert.Equal(t, []string{"g"}, e.names())
-				same(t, changed, e.onHopsFS("g"), "g on HopsFS")
+				require.NoError(e.t, <-renamed)
+				require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+				assert.Equal(e.t, []string{"g"}, e.names())
+				same(e.t, changed, e.onHopsFS("g"), "g on HopsFS")
 			})
 		})
 	}
@@ -296,28 +296,28 @@ func TestAChangeWhoseAnswerIsLostStays(t *testing.T) {
 				e.put("f", strings.Repeat("o", size))
 				e.put("f.tmp", saved)
 				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-				require.NoError(t, err)
-				require.NoError(t, e.write(h, "OLD"))
+				require.NoError(e.t, err)
+				require.NoError(e.t, e.write(h, "OLD"))
 				e.lookup("f.tmp")
 
 				if change == "rename" {
 					cutter.answers.Store(1)
 					err = e.root.Rename(ctx, &fuse.RenameRequest{OldName: "f.tmp", NewName: "f"}, e.root)
-					assert.NoError(t, err)
-					require.Equal(t, []string{"f"}, e.names(), "HopsFS has renamed the file")
+					assert.NoError(e.t, err)
+					require.Equal(e.t, []string{"f"}, e.names(), "HopsFS has renamed the file")
 				} else {
 					cutter.answers.Store(2) // the client asks for the file first
 					e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
-					require.Equal(t, []string{"f.tmp"}, e.names(), "HopsFS has deleted the file")
+					require.Equal(e.t, []string{"f.tmp"}, e.names(), "HopsFS has deleted the file")
 				}
-				require.EqualValues(t, 1, cutter.cuts.Load(), "answers lost")
+				require.EqualValues(e.t, 1, cutter.cuts.Load(), "answers lost")
 
 				e.close(h)
 				if change == "rename" {
-					assert.Equal(t, []string{"f"}, e.names())
-					same(t, saved, e.onHopsFS("f"), "f on HopsFS")
+					assert.Equal(e.t, []string{"f"}, e.names())
+					same(e.t, saved, e.onHopsFS("f"), "f on HopsFS")
 				} else {
-					assert.Equal(t, []string{"f.tmp"}, e.names())
+					assert.Equal(e.t, []string{"f.tmp"}, e.names())
 				}
 			})
 		})
@@ -331,14 +331,14 @@ func TestARefusedRenameLeavesTheOpenTarget(t *testing.T) {
 		e.put("f", strings.Repeat("o", size))
 		e.put("f.tmp", "never saved")
 		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-		require.NoError(t, err)
-		require.NoError(t, e.write(h, "NEW"))
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.write(h, "NEW"))
 		e.lookup("f.tmp")
-		require.NoError(t, e.ext.Remove(path.Join(e.dir, "f.tmp")))
+		require.NoError(e.t, e.ext.Remove(path.Join(e.dir, "f.tmp")))
 		err = e.root.Rename(ctx, &fuse.RenameRequest{OldName: "f.tmp", NewName: "f"}, e.root)
-		assert.Equal(t, syscall.ENOENT, err)
+		assert.Equal(e.t, syscall.ENOENT, err)
 		e.close(h)
-		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+		same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
@@ -381,18 +381,18 @@ func TestASaveKeepsTheNameOnHopsFS(t *testing.T) {
 		hooks := e.uploadHooks()
 		e.put("f", strings.Repeat("o", size))
 		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-		require.NoError(t, err)
-		require.NoError(t, e.write(h, "NEW"))
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.write(h, "NEW"))
 		looked := false
 		hook := func() {
 			looked = true
 			_, err := e.ext.Stat(path.Join(e.dir, "f"))
-			assert.NoError(t, err, "f right before the mount makes it again")
+			assert.NoError(e.t, err, "f right before the mount makes it again")
 		}
 		hooks.beforeCreate.Store(&hook)
 		e.close(h)
-		require.True(t, looked)
-		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+		require.True(e.t, looked)
+		same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
@@ -401,11 +401,11 @@ func TestTheCloseOfAFileMadeReadOnlyLands(t *testing.T) {
 	withNodes(t, true, func(e *nodeEnv, size int) {
 		e.put("f", strings.Repeat("o", size))
 		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-		require.NoError(t, err)
-		require.NoError(t, e.write(h, "NEW"))
-		require.NoError(t, e.ext.Chmod(path.Join(e.dir, "f"), 0444))
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.write(h, "NEW"))
+		require.NoError(e.t, e.ext.Chmod(path.Join(e.dir, "f"), 0444))
 		e.close(h)
-		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+		same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
@@ -487,15 +487,15 @@ func TestACopyThatEndsEarlyIsNoFile(t *testing.T) {
 				half.halve.Store(staging)
 				h, err := e.open(file, fuse.OpenReadWrite)
 				if !staging {
-					require.NoError(t, err)
+					require.NoError(e.t, err)
 					half.halve.Store(true)
 					err = e.write(h, "NEW")
 				}
-				assert.Equal(t, syscall.EIO, err)
+				assert.Equal(e.t, syscall.EIO, err)
 				if h != nil {
 					e.close(h)
 				}
-				same(t, old, e.onHopsFS("f"), "f on HopsFS")
+				same(e.t, old, e.onHopsFS("f"), "f on HopsFS")
 			})
 		})
 	}
@@ -507,15 +507,15 @@ func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
 	withNodes(t, true, func(e *nodeEnv, size int) {
 		e.put("f", strings.Repeat("o", size))
 		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-		require.NoError(t, err)
-		require.NoError(t, e.write(h, "NEW"))
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.write(h, "NEW"))
 		e.put("f", strings.Repeat("s", size))
-		require.NoError(t, e.ext.Chmod(e.dir, 0555))
+		require.NoError(e.t, e.ext.Chmod(e.dir, 0555))
 		err = e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
-		require.NoError(t, e.ext.Chmod(e.dir, 0755))
-		assert.Equal(t, syscall.EPERM, err)
+		require.NoError(e.t, e.ext.Chmod(e.dir, 0755))
+		assert.Equal(e.t, syscall.EPERM, err)
 		e.close(h)
-		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+		same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
@@ -527,27 +527,27 @@ func TestASaveOverAFileThatAnotherClientHasOpen(t *testing.T) {
 			withNodes(t, true, func(e *nodeEnv, size int) {
 				e.put("f", strings.Repeat("o", size))
 				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-				require.NoError(t, err)
-				require.NoError(t, e.write(h, "NEW"))
+				require.NoError(e.t, err)
+				require.NoError(e.t, e.write(h, "NEW"))
 
 				tls, err := testTLSEnabled()
-				require.NoError(t, err)
+				require.NoError(e.t, err)
 				acc, err := NewHdfsAccessor(testNameNodeAddress(), WallClock{}, TLSConfig{TLS: tls, RootCABundle: RootCABundle, ClientCertificate: ClientCertificate, ClientKey: ClientKey})
-				require.NoError(t, err)
-				require.NoError(t, acc.EnsureConnected())
+				require.NoError(e.t, err)
+				require.NoError(e.t, acc.EnsureConnected())
 				defer acc.Close()
 				w, err := acc.CreateFileWithGroup(path.Join(e.dir, "f"), 0644, true, "")
-				require.NoError(t, err)
+				require.NoError(e.t, err)
 				_, err = w.Write([]byte(strings.Repeat("s", size)))
-				require.NoError(t, err)
+				require.NoError(e.t, err)
 				if killed {
-					require.NoError(t, acc.Close()) // its connection ends, and HopsFS keeps its lease
+					require.NoError(e.t, acc.Close()) // its connection ends, and HopsFS keeps its lease
 				}
 
 				start := time.Now()
 				e.close(h)
-				assert.Less(t, time.Since(start), 5*time.Second, "the close")
-				same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+				assert.Less(e.t, time.Since(start), 5*time.Second, "the close")
+				same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
 			})
 		})
 	}
@@ -561,17 +561,17 @@ func TestAHandleThatMayWriteKeepsTheNode(t *testing.T) {
 		e.put("f", old)
 		file := e.lookup("f")
 		h, err := e.open(file, fuse.OpenReadWrite)
-		require.NoError(t, err)
+		require.NoError(e.t, err)
 		e.put("f", strings.Repeat("s", size+1))
 		file.sharedUntil = time.Time{}
 		beside, err := e.open(file, fuse.OpenReadOnly)
-		require.NoError(t, err)
-		same(t, old, e.read(beside, size), "the open beside it reads")
-		require.NoError(t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
-		require.NoError(t, e.write(h, "NEW"))
+		require.NoError(e.t, err)
+		same(e.t, old, e.read(beside, size), "the open beside it reads")
+		require.NoError(e.t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+		require.NoError(e.t, e.write(h, "NEW"))
 		e.close(beside)
 		e.close(h)
-		assert.Empty(t, e.names())
+		assert.Empty(e.t, e.names())
 	})
 }
 
@@ -584,17 +584,17 @@ func TestOpensBesideAReaderAskOnce(t *testing.T) {
 				e.put("f", strings.Repeat("o", size))
 				file := e.lookup("f")
 				h, err := e.open(file, fuse.OpenReadOnly)
-				require.NoError(t, err)
+				require.NoError(e.t, err)
 				defer e.close(h)
 				file.sharedUntil = time.Time{}
 				e.acc.stats.Store(0)
 				start := time.Now()
 				for i := 0; i < 20; i++ {
 					b, err := e.open(file, fuse.OpenReadOnly)
-					require.NoError(t, err)
+					require.NoError(e.t, err)
 					e.close(b)
 				}
-				assert.LessOrEqual(t, e.acc.stats.Load(), 1+int32(time.Since(start)/CacheAttrsTimeDuration), "calls to HopsFS")
+				assert.LessOrEqual(e.t, e.acc.stats.Load(), 1+int32(time.Since(start)/CacheAttrsTimeDuration), "calls to HopsFS")
 			})
 		})
 	}
@@ -607,16 +607,16 @@ func TestARefusedCloseIsNotTriedAgainAtTheRelease(t *testing.T) {
 		old := strings.Repeat("o", size)
 		e.put("f", old)
 		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-		require.NoError(t, err)
-		require.NoError(t, e.write(h, "NEW"))
-		require.NoError(t, e.ext.Chmod(path.Join(e.dir, "f"), 0444))
-		require.NoError(t, e.ext.Chmod(e.dir, 0555))
-		assert.Equal(t, syscall.EPERM, h.Flush(ctx, &fuse.FlushRequest{}))
-		require.NoError(t, e.ext.Chmod(e.dir, 0755))
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.write(h, "NEW"))
+		require.NoError(e.t, e.ext.Chmod(path.Join(e.dir, "f"), 0444))
+		require.NoError(e.t, e.ext.Chmod(e.dir, 0555))
+		assert.Equal(e.t, syscall.EPERM, h.Flush(ctx, &fuse.FlushRequest{}))
+		require.NoError(e.t, e.ext.Chmod(e.dir, 0755))
 		tried := hooks.creates.Load()
-		require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
-		assert.Equal(t, tried, hooks.creates.Load(), "uploads")
-		same(t, old, e.onHopsFS("f"), "f on HopsFS")
+		require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+		assert.Equal(e.t, tried, hooks.creates.Load(), "uploads")
+		same(e.t, old, e.onHopsFS("f"), "f on HopsFS")
 	})
 }
 
@@ -631,8 +631,8 @@ func TestAnUploadThatOutlastsAChangeOfItsName(t *testing.T) {
 				next := strings.Repeat("s", size)
 				e.put("f", strings.Repeat("o", size))
 				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
-				require.NoError(t, err)
-				require.NoError(t, e.write(h, strings.Repeat("n", size)))
+				require.NoError(e.t, err)
+				require.NoError(e.t, e.write(h, strings.Repeat("n", size)))
 				onHopsFS, changed := make(chan bool), make(chan error, 1)
 				after := func() {
 					close(onHopsFS)
@@ -652,14 +652,14 @@ func TestAnUploadThatOutlastsAChangeOfItsName(t *testing.T) {
 					<-onHopsFS
 				}
 				hooks.beforeComplete.Store(&hook)
-				assert.NoError(t, h.Flush(ctx, &fuse.FlushRequest{}))
-				require.NoError(t, <-changed)
-				require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
+				assert.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}))
+				require.NoError(e.t, <-changed)
+				require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
 				if change == "deleted" {
-					assert.Empty(t, e.names())
+					assert.Empty(e.t, e.names())
 				} else {
-					assert.Equal(t, []string{"f"}, e.names())
-					same(t, next, e.onHopsFS("f"), "f on HopsFS")
+					assert.Equal(e.t, []string{"f"}, e.names())
+					same(e.t, next, e.onHopsFS("f"), "f on HopsFS")
 				}
 			})
 		})
@@ -672,13 +672,13 @@ func TestARefusedCloseLeavesTheOtherOpenFiles(t *testing.T) {
 	withNodes(t, true, func(e *nodeEnv, size int) {
 		content := strings.Repeat("n", size)
 		a, b := e.create("a"), e.create("b")
-		require.NoError(t, e.write(a, content))
-		require.NoError(t, e.ext.Remove(path.Join(e.dir, "a")))
-		assert.NoError(t, a.Flush(ctx, &fuse.FlushRequest{}), "the close of a")
-		assert.NoError(t, b.Flush(ctx, &fuse.FlushRequest{}), "the close of b")
-		require.NoError(t, a.Release(ctx, &fuse.ReleaseRequest{}))
-		require.NoError(t, b.Release(ctx, &fuse.ReleaseRequest{}))
-		same(t, content, e.onHopsFS("a"), "a on HopsFS")
-		assert.Empty(t, e.onHopsFS("b"))
+		require.NoError(e.t, e.write(a, content))
+		require.NoError(e.t, e.ext.Remove(path.Join(e.dir, "a")))
+		assert.NoError(e.t, a.Flush(ctx, &fuse.FlushRequest{}), "the close of a")
+		assert.NoError(e.t, b.Flush(ctx, &fuse.FlushRequest{}), "the close of b")
+		require.NoError(e.t, a.Release(ctx, &fuse.ReleaseRequest{}))
+		require.NoError(e.t, b.Release(ctx, &fuse.ReleaseRequest{}))
+		same(e.t, content, e.onHopsFS("a"), "a on HopsFS")
+		assert.Empty(e.t, e.onHopsFS("b"))
 	})
 }
