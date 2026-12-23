@@ -235,6 +235,7 @@ func TestFlushOfANewFileHoldsNoConnectorDuringTheUpload(t *testing.T) {
 		return len(p), nil
 	}).AnyTimes()
 	writer.EXPECT().Close().Return(nil).AnyTimes()
+	writer.EXPECT().FileID().Return(uint64(0)).AnyTimes()
 	connector.EXPECT().CreateFileWithGroup(fileName, gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(string, os.FileMode, bool, string) (HdfsWriter, error) { takeUp(); return writer, nil }).AnyTimes()
 	connector.EXPECT().Remove(fileName).DoAndReturn(func(string) error { takeUp(); return nil }).AnyTimes()
