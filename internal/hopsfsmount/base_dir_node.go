@@ -126,8 +126,10 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 			}
 		case *FileINode:
 			if !isDir && !n.is(nodeDead) {
-				n.setAttrs(attrs)
-				return node
+				if n.takeStatus(attrs) {
+					return node
+				}
+				dir.lookUpAgain(parent, name)
 			}
 		}
 		dir.deleteChildLocked(name)
@@ -238,6 +240,14 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 	dir.childrenMutex.Unlock()
 }
 
+// lookUpAgain has the kernel forget which node name is for. It does so outside the request, which may
+// hold the folder's lock in the kernel.
+func (dir *baseDirNode) lookUpAgain(parent Pather, name string) {
+	if invalidate := dir.FileSystem.invalidateEntry; invalidate != nil {
+		go invalidate(parent.(fs.Node), name)
+	}
+}
+
 // refreshAttrsFromParent stats the backend for the node self, whose cached
 // attributes and parent are cache, for an Attr request. It makes no node and
 // puts none in the children map: Attr runs without the parent's lock, beside
@@ -278,10 +288,14 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 	dir.removeNegativeCacheEntry(name)
 	// a.Name is only the last element of backendPath, which a rename may have
 	// changed since: the node keeps the name it has.
-	cache.updateAttrs(func(attrs *Attrs) {
-		a.Name = attrs.Name
-		*attrs = a
-	})
+	if !cache.takeStatus(a) { // the name is another file's: the next stat or open by name is for that one
+		if dir.removeChildIfSame(name, self) {
+			if tn := trackedOf(self); tn != nil {
+				dir.FileSystem.tracker.retire(tn)
+			}
+		}
+		dir.lookUpAgain(parent, name)
+	}
 	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: a.Size,
 		IsDir: a.Mode.IsDir(), IsRegular: a.Mode.IsRegular()})
 	return nil

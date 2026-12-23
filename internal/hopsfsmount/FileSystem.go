@@ -45,6 +45,9 @@ type FileSystem struct {
 	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
 	invalidateAttr            func(fs.Node) error // has the kernel ask for a node's attributes again, nil when not served
 	invalidateData            func(fs.Node) error // has it drop the node's pages too, and waits for those in use
+
+	// has the kernel look a name up again, and waits for the folder's lock there
+	invalidateEntry func(parent fs.Node, name string) error
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces
@@ -123,6 +126,7 @@ func (filesystem *FileSystem) useServer(server *fs.Server) {
 	// drops the node's pages too and waits for one that is being read: not from inside a request.
 	filesystem.invalidateAttr = func(node fs.Node) error { return server.InvalidateNodeDataRange(node, -1, 0) }
 	filesystem.invalidateData = server.InvalidateNodeData
+	filesystem.invalidateEntry = server.InvalidateEntry
 }
 
 // Unmounts the filesysten (invokes fusermount tool)

@@ -17,12 +17,35 @@ type attrCache struct {
 	attrMu       sync.Mutex
 	attr         Attrs
 	parentPather Pather // nil for the mount root
+	held         uint64 // HopsFS' id of the file that an open reader keeps, 0 for none: see takeStatus
 }
 
 func (c *attrCache) attrs() Attrs {
 	c.attrMu.Lock()
 	defer c.attrMu.Unlock()
 	return c.attr
+}
+
+// hold says which file an open reader keeps, 0 for none.
+func (c *attrCache) hold(fileID uint64) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	c.held = fileID
+}
+
+// takeStatus sets the attributes to what HopsFS says of the file under the node's name, which keeps
+// its Name. When a reader holds another file, the node keeps that one's: the kernel would cut or pad
+// the reads at the new file's size. It reports whether the status was taken. A listing's status can
+// live longer than a stat's, so one that is not taken moves no expiry.
+func (c *attrCache) takeStatus(a Attrs) bool {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	if c.held != 0 && a.FileID != 0 && c.held != a.FileID {
+		return false
+	}
+	a.Name = c.attr.Name
+	c.attr = a
+	return true
 }
 
 func (c *attrCache) setAttrs(a Attrs) {

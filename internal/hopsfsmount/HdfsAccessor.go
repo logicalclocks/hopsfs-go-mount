@@ -152,7 +152,7 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 	}
 }
 
-// Opens HDFS file for reading
+// Opens HDFS file for reading. The reader keeps this file, whatever happens to its path.
 func (dfs *HdfsAccessorImpl) OpenRead(path string) (ReadSeekCloser, error) {
 	// Blocking read. This is to reduce the connections pressue on hadoop-name-node
 	dfs.lockHadoopClient()
@@ -165,7 +165,7 @@ func (dfs *HdfsAccessorImpl) OpenRead(path string) (ReadSeekCloser, error) {
 	}
 
 	startTime := time.Now()
-	reader, err := dfs.MetadataClient.Open(path)
+	reader, err := dfs.MetadataClient.OpenLocated(path)
 	duration := time.Since(startTime)
 
 	logger.Debug("Backend OpenRead", logger.Fields{Operation: Open, Path: path, Duration: fmt.Sprintf("%.3fms", duration.Seconds()*1000)})
