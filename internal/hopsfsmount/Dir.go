@@ -68,7 +68,7 @@ func (dir *DirINode) Attr(ctx context.Context, a *fuse.Attr) error {
 		if dir.isRoot() {
 			err = dir.refreshRootAttrs()
 		} else {
-			err = refreshAttrsFromParent(&dir.attrCache, dir, GetattrDir)
+			err = refreshAttrsFromParent(&dir.attrCache, dir, GetattrDir, true)
 		}
 		if err != nil {
 			return err
@@ -104,11 +104,23 @@ func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 	}
 
 	if node := dir.getChildInode(opName, name); node != nil {
-		return node, nil
+		// While a reader holds the file, another client may have deleted it, or saved over it.
+		if file, ok := node.(*FileINode); ok {
+			if err := file.refreshHeld(opName); err != nil {
+				return nil, err
+			}
+		}
+		if dir.hasChild(name, node) {
+			return node, nil
+		}
 	}
 
 	// Check negative cache before hitting the backend.
 	if dir.checkNegativeCache(opName, name) {
+		return nil, syscall.ENOENT
+	}
+
+	if !takesName(name) {
 		return nil, syscall.ENOENT
 	}
 
@@ -179,6 +191,9 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 	if err := dir.FileSystem.checkPathChangeAllowed(Mkdir, targetPath); err != nil {
 		return nil, err
 	}
+	if err := dir.checkNewName(Mkdir, req.Name); err != nil {
+		return nil, err
+	}
 
 	if dir.FileSystem.tracker.refusesNewNodes() {
 		return nil, syscall.ENOMEM
@@ -228,6 +243,9 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 
 	targetPath := dir.AbsolutePathForChild(req.Name)
 	if err := dir.FileSystem.checkPathChangeAllowed(Create, targetPath); err != nil {
+		return nil, nil, err
+	}
+	if err := dir.checkNewName(Create, req.Name); err != nil {
 		return nil, nil, err
 	}
 	req.Mode = ComputePermissions(req.Mode)
@@ -317,9 +335,17 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
+	file, _ := dir.getChildInode(Remove, req.Name).(*FileINode)
+	locked := file != nil && file.lockForUnlink()
+	if locked {
+		defer file.unlockData()
+	}
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == nil {
 		dir.entriesChanged.Store(true)
+		if file != nil {
+			file.unlink(locked)
+		}
 		dir.removeChildInode(Remove, req.Name)
 		dir.addNegativeCacheEntry(req.Name)
 		if StagingCache != nil {
@@ -450,6 +476,9 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	if err := srcParent.FileSystem.checkPathChangeAllowed(operationName, newPath); err != nil {
 		return err
 	}
+	if err := dstDir.checkNewName(operationName, newName); err != nil {
+		return err
+	}
 	logger.Debug("Renaming", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 
 	// Inspect local caches only — do not stat the backend before the rename. The backend
@@ -458,12 +487,23 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	srcInode := srcParent.getChildInode(operationName, oldName)
 	dstInode := dstDir.getChildInode(operationName, newName)
 
+	replaced, _ := dstInode.(*FileINode)
+	if srcInode == dstInode {
+		replaced = nil // one file under both names
+	}
+	replacedLocked := replaced != nil && replaced.lockForUnlink()
+	if replacedLocked {
+		defer replaced.unlockData()
+	}
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err
 	}
 	srcParent.entriesChanged.Store(true)
 	dstDir.entriesChanged.Store(true)
+	if replaced != nil {
+		replaced.unlink(replacedLocked)
+	}
 
 	if StagingCache != nil {
 		StagingCache.Rename(oldPath, newPath)

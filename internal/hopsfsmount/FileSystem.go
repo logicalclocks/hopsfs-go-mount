@@ -38,11 +38,16 @@ type FileSystem struct {
 	Clock               Clock                    // interface to get wall clock time
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
 
-	closeOnUnmount            []io.Closer     // list of opened files (zip archives) to be closed on unmount
-	closeOnUnmountLock        sync.Mutex      // mutex to protect closeOnUnmount
-	virtualRootCollisions     map[string]bool // Configured virtual root names that collide with a real backend entry at the mount root
-	virtualRootCollisionsLock sync.RWMutex    // guards virtualRootCollisions
-	tracker                   *nodeTracker    // which nodes the kernel holds, and removal of the others
+	closeOnUnmount            []io.Closer         // list of opened files (zip archives) to be closed on unmount
+	closeOnUnmountLock        sync.Mutex          // mutex to protect closeOnUnmount
+	virtualRootCollisions     map[string]bool     // Configured virtual root names that collide with a real backend entry at the mount root
+	virtualRootCollisionsLock sync.RWMutex        // guards virtualRootCollisions
+	tracker                   *nodeTracker        // which nodes the kernel holds, and removal of the others
+	invalidateAttr            func(fs.Node) error // has the kernel ask for a node's attributes again, nil when not served
+	invalidateData            func(fs.Node) error // has it drop the node's pages too, and waits for those in use
+
+	// has the kernel look a name up again, and waits for the folder's lock there
+	invalidateEntry func(parent fs.Node, name string) error
 }
 
 // Verify that *FileSystem implements necesary FUSE interfaces
@@ -112,7 +117,16 @@ func (filesystem *FileSystem) Mount(mountPoint string, conf ...fuse.MountOption)
 func (filesystem *FileSystem) Serve(conn *fuse.Conn) error {
 	server := fs.New(conn, nil)
 	filesystem.tracker.start(server.InvalidateEntry)
+	filesystem.useServer(server)
 	return server.Serve(filesystem)
+}
+
+func (filesystem *FileSystem) useServer(server *fs.Server) {
+	// Offset -1 is for the attributes alone. server.InvalidateNodeAttr sends 0, for which the kernel
+	// drops the node's pages too and waits for one that is being read: not from inside a request.
+	filesystem.invalidateAttr = func(node fs.Node) error { return server.InvalidateNodeDataRange(node, -1, 0) }
+	filesystem.invalidateData = server.InvalidateNodeData
+	filesystem.invalidateEntry = server.InvalidateEntry
 }
 
 // Unmounts the filesysten (invokes fusermount tool)

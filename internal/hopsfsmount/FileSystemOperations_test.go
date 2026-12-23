@@ -181,7 +181,7 @@ func TestListingAttrsWindowIntegration(t *testing.T) {
 		if err := hdfsAccessor.Mkdir(hdfsDir, os.ModeDir|os.FileMode(0755)); err != nil {
 			t.Fatalf("Backend Mkdir failed: %v", err)
 		}
-		defer hdfsAccessor.Remove(hdfsDir)
+		defer os.RemoveAll(testDir)
 		writeBackend := func(name string, mode os.FileMode, data string) {
 			writer, err := hdfsAccessor.CreateFile(filepath.Join(hdfsDir, name), mode, true)
 			if err != nil {
@@ -555,6 +555,7 @@ func TestRename1(t *testing.T) {
 		file2 = filepath.Join(dir, uniqueTestName("file2"))
 		rmDir(t, dir)
 		mkdir(t, dir)
+		defer os.RemoveAll(dir)
 		t.Run("test2", func(t *testing.T) {
 			renameTestInt(t, file1, file2)
 		})
@@ -1351,10 +1352,10 @@ func testConcurrentWritesWithFlushInt(t *testing.T, delaySyncUntilClose bool) {
 
 		// Test parameters
 		numThreads := 3
-		bytesPerThread := 128 * 1024 * 1024 // 128MB per thread
-		chunkSize := 64 * 1024              // 64KB chunks
-		syncEveryMB := 30                   // Sync after every 10MB
-		useSync := true                     // true = Sync(), false = no sync
+		bytesPerThread := 13 * 1024 * 1024 // 13MB per thread: each sync uploads the whole file again
+		chunkSize := 64 * 1024             // 64KB chunks
+		syncEveryMB := 3                   // Sync after every 3MB
+		useSync := true                    // true = Sync(), false = no sync
 		syncEveryBytes := syncEveryMB * 1024 * 1024
 		totalFileSize := int64(numThreads * bytesPerThread)
 
