@@ -26,7 +26,7 @@ import (
 // uploadHooks runs each hook once, right before the mount's next call of that kind reaches HopsFS.
 type uploadHooks struct {
 	HdfsAccessor
-	beforeComplete atomic.Pointer[func()]
+	beforeRemove, beforeCreate, beforeComplete atomic.Pointer[func()]
 }
 
 func runOnce(hook *atomic.Pointer[func()]) {
@@ -35,7 +35,13 @@ func runOnce(hook *atomic.Pointer[func()]) {
 	}
 }
 
+func (u *uploadHooks) Remove(p string) error {
+	runOnce(&u.beforeRemove)
+	return u.HdfsAccessor.Remove(p)
+}
+
 func (u *uploadHooks) CreateFileWithGroup(p string, mode os.FileMode, overwrite bool, group string) (HdfsWriter, error) {
+	runOnce(&u.beforeCreate)
 	w, err := u.HdfsAccessor.CreateFileWithGroup(p, mode, overwrite, group)
 	if err != nil {
 		return nil, err
@@ -153,6 +159,57 @@ func TestAnUploadIsNotTakenForAnotherClientsFile(t *testing.T) {
 				require.NoError(t, err)
 				same(t, theirs, e.read(r, size), "a read of state here")
 				e.close(r)
+			})
+		})
+	}
+}
+
+// A rename of a file whose close is uploading. mount is where the mount is in the close when HopsFS
+// gets the rename. patience is how long the upload stands still for it there: a rename waits 5 s.
+func TestARenameDuringACloseMovesTheNewBytes(t *testing.T) {
+	for _, c := range []struct {
+		at       string
+		patience time.Duration
+	}{{"before the upload", 4 * time.Second}, {"before its end", 4 * time.Second}, {"before its end", 7 * time.Second}} {
+		t.Run(fmt.Sprintf("%s, %v", c.at, c.patience), func(t *testing.T) {
+			withNodes(t, true, func(e *nodeEnv, size int) {
+				hooks := e.uploadHooks()
+				changed := strings.Repeat("n", size)
+				e.put("f", strings.Repeat("o", size))
+				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+				require.NoError(t, err)
+				require.NoError(t, e.write(h, changed))
+
+				onHopsFS, closed, renamed := make(chan bool), make(chan bool), make(chan error, 1)
+				after := func() { // HopsFS has renamed the file and the mount does not know it yet
+					close(onHopsFS)
+					select {
+					case <-closed:
+					case <-time.After(3 * time.Second):
+					}
+				}
+				e.acc.afterRename.Store(&after)
+				hook := func() {
+					go func() {
+						renamed <- e.root.Rename(ctx, &fuse.RenameRequest{OldName: "f", NewName: "g"}, e.root)
+					}()
+					select {
+					case <-onHopsFS:
+					case <-time.After(c.patience):
+					}
+				}
+				if c.at == "before the upload" {
+					hooks.beforeRemove.Store(&hook)
+					hooks.beforeCreate.Store(&hook)
+				} else {
+					hooks.beforeComplete.Store(&hook)
+				}
+				assert.NoError(t, h.Flush(ctx, &fuse.FlushRequest{}))
+				close(closed)
+				require.NoError(t, <-renamed)
+				require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
+				assert.Equal(t, []string{"g"}, e.names())
+				same(t, changed, e.onHopsFS("g"), "g on HopsFS")
 			})
 		})
 	}

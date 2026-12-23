@@ -266,13 +266,13 @@ func (file *FileINode) closeStaging() {
 	}
 }
 
-// unlinkWait bounds how long a delete of a file, or a rename over it, waits for a close of it that
-// is uploading: the folder's lookups wait too. Past it the change goes on, and that close finds the
+// unlinkWait bounds how long a delete of a file, or a rename of it or over it, waits for a close of it
+// that is uploading: the folder's lookups wait too. Past it the change goes on, and that close finds the
 // mark before its next attempt. The attempt already running can still bring the file back.
 const unlinkWait = 5 * time.Second
 
-// lockForUnlink takes dataMutex for a delete of the file, or a rename over it: held until the file
-// is marked, no write or close of it runs in between. The caller unlocks when it returns true.
+// lockForUnlink takes dataMutex for a delete of the file, or a rename of it or over it: held until the
+// file is marked or has its new name, no write or close of it runs in between. The caller unlocks when it returns true.
 func (file *FileINode) lockForUnlink() bool {
 	for deadline := time.Now().Add(unlinkWait); !file.dataMutex.TryLock(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {

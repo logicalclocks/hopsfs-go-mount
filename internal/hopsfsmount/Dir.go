@@ -509,6 +509,9 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	srcInode := srcParent.getChildInode(operationName, oldName)
 	dstInode := dstDir.getChildInode(operationName, newName)
 
+	if moved, ok := srcInode.(*FileINode); ok && moved.lockForUnlink() {
+		defer moved.unlockData() // a close of it ends before the rename, or starts under the new name
+	}
 	replaced, _ := dstInode.(*FileINode)
 	if srcInode == dstInode {
 		replaced = nil // one file under both names
