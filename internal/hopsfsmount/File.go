@@ -55,6 +55,7 @@ type FileINode struct {
 	newToKernel      atomic.Bool   // an open took another client's file, and the kernel has not asked for its size since
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
+	owed             bool          // a write came after the last flush began (protected by dataMutex)
 	setMtime         *time.Time    // time a program set on a file with unflushed writes, stored after the upload (protected by dataMutex)
 	toldSize         atomic.Uint64 // the size the kernel was told last
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
@@ -305,6 +306,7 @@ func (file *FileINode) closePendingWriter() {
 // Must be called with dataMutex held
 func (file *FileINode) markDirty() {
 	file.isDirty = true
+	file.owed = true
 	file.setMtime = nil
 	now := file.FileSystem.Clock.Now()
 	file.updateAttrs(func(attrs *Attrs) { attrs.Mtime = now })
@@ -313,6 +315,7 @@ func (file *FileINode) markDirty() {
 // Flushes file to DFS if dirty
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1) via flushAttempt
 func (file *FileINode) flushToDFS(operation string) error {
+	file.owed = false
 	if file.unlinked.Load() {
 		file.isDirty = false
 		return nil

@@ -136,7 +136,7 @@ func TestListingAndFlushOfAFileShareItsAttributes(t *testing.T) {
 }
 
 func TestListingAndTruncateOfAFileShareItsAttributes(t *testing.T) {
-	_, connector, root := newMockedFileSystem(t)
+	mockCtrl, connector, root := newMockedFileSystem(t)
 	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Name: "f", Mode: 0644, Size: 5}).(*FileINode)
 	handle := openForWrite(t, connector, file, "/f")
 
@@ -156,6 +156,7 @@ func TestListingAndTruncateOfAFileShareItsAttributes(t *testing.T) {
 			assert.Nil(t, file.Setattr(nil, &fuse.SetattrRequest{Valid: fuse.SetattrSize, Size: 2}, &fuse.SetattrResponse{}))
 		},
 	)
+	expectUpload(mockCtrl, connector, "/f", nil) // by the release, as no flush came before it
 	assert.Nil(t, handle.Release(nil, nil))
 }
 

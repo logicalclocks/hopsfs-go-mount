@@ -27,6 +27,7 @@ import (
 type uploadHooks struct {
 	HdfsAccessor
 	beforeRemove, beforeCreate, beforeComplete atomic.Pointer[func()]
+	creates                                    atomic.Int32
 }
 
 func runOnce(hook *atomic.Pointer[func()]) {
@@ -42,6 +43,7 @@ func (u *uploadHooks) Remove(p string) error {
 
 func (u *uploadHooks) CreateFileWithGroup(p string, mode os.FileMode, overwrite bool, group string) (HdfsWriter, error) {
 	runOnce(&u.beforeCreate)
+	u.creates.Add(1)
 	w, err := u.HdfsAccessor.CreateFileWithGroup(p, mode, overwrite, group)
 	if err != nil {
 		return nil, err
@@ -369,6 +371,24 @@ func TestTheCloseOfAFileMadeReadOnlyLands(t *testing.T) {
 	})
 }
 
+// A program maps a file for shared writing, closes it and writes through the map. The kernel sends
+// those bytes after the close.
+func TestAWriteThroughAMapAfterTheCloseLands(t *testing.T) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
+		e.saveRemote("f", strings.Repeat("o", 8192))
+		fd, err := syscall.Open(e.local("f"), syscall.O_RDWR, 0)
+		require.NoError(t, err)
+		m, err := syscall.Mmap(fd, 0, 8192, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+		require.NoError(t, err)
+		require.NoError(t, syscall.Close(fd))
+		copy(m[4096:], "NEW")
+		require.NoError(t, syscall.Munmap(m))
+		want := strings.Repeat("o", 4096) + "NEW" + strings.Repeat("o", 4093)
+		assert.Eventually(t, func() bool { b, err := e.ext.ReadFile(e.remote("f")); return err == nil && string(b) == want },
+			10*time.Second, 100*time.Millisecond, "f on HopsFS")
+	})
+}
+
 // HopsFS refuses a delete plainly, and another client has saved the file before. The program that holds
 // the file open closes it, and its save lands: only a delete that HopsFS made may drop it.
 func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
@@ -419,4 +439,24 @@ func TestASaveOverAFileThatAnotherClientHasOpen(t *testing.T) {
 			})
 		})
 	}
+}
+
+// HopsFS refuses the upload of a close. The program has the error, and the release tries nothing again.
+func TestARefusedCloseIsNotTriedAgainAtTheRelease(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		hooks := e.uploadHooks()
+		old := strings.Repeat("o", size)
+		e.put("f", old)
+		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+		require.NoError(t, err)
+		require.NoError(t, e.write(h, "NEW"))
+		require.NoError(t, e.ext.Chmod(path.Join(e.dir, "f"), 0444))
+		require.NoError(t, e.ext.Chmod(e.dir, 0555))
+		assert.Equal(t, syscall.EPERM, h.Flush(ctx, &fuse.FlushRequest{}))
+		require.NoError(t, e.ext.Chmod(e.dir, 0755))
+		tried := hooks.creates.Load()
+		require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
+		assert.Equal(t, tried, hooks.creates.Load(), "uploads")
+		same(t, old, e.onHopsFS("f"), "f on HopsFS")
+	})
 }

@@ -175,7 +175,7 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 }
 
 // Closes the handle
-// NOTE: Do NOT call flushToDFS here! Data must be uploaded in Flush(), not Release().
+// NOTE: Do NOT call flushToDFS here for what a Flush has seen! Data must be uploaded in Flush(), not Release().
 // Release() is asynchronous - the kernel does NOT wait for it to complete before
 // returning from close(). Only Flush() is synchronous and guarantees data is uploaded
 // before the close() syscall returns. Calling flushToDFS here would mean retries could
@@ -188,6 +188,14 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
+
+	if fh.File.owed && fh.File.countActiveHandles() == 1 {
+		// Only a map of the file writes after the last close. That close has answered, so an error
+		// can go to the log alone.
+		if err := fh.File.flushToDFS(Close); err != nil {
+			logger.Error("What a map wrote after the close is lost, as its upload failed", fh.logInfo(logger.Fields{Operation: Close, FileSize: fh.File.attrs().Size, Error: err}))
+		}
+	}
 
 	//close the file handle if it is the last handle
 	fh.File.InvalidateMetadataCache()
