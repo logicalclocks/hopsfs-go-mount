@@ -287,8 +287,16 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 	}
 
 	dir.removeNegativeCacheEntry(req.Name)
+	// A file that a program has open can get its name back after the lookup that said the name was
+	// absent (stagingForWrite). ESTALE has the kernel look the name up again and open that file.
+	if open, ok := dir.getChildInode(Create, req.Name).(*FileINode); ok && (open.isHeld() || open.heldBeside(nil)) {
+		return nil, nil, syscall.ESTALE
+	}
 	file := (dir.addOrUpdateChildInodeAttrs(Create, req.Name, newFileAttrs)).(*FileINode)
 	handle, err := file.NewFileHandle(false, req.Flags)
+	if err == syscall.ESTALE {
+		return nil, nil, err // the same, right after the check: the file stays in its folder
+	}
 	if err == syscall.EEXIST && req.Flags&fuse.OpenExclusive == 0 {
 		// The kernel sends CREATE when the lookup before it said the name was
 		// absent: this mount's negative cache, or another client created the

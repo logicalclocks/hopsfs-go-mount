@@ -857,9 +857,9 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 	}
 
 	if operation == Create {
-		// there must be no existing file handles for create operation
+		// there must be no existing file handles for create operation, see Create
 		if file.fileProxy != nil {
-			logger.Panic("Unexpected file state during creation", file.logInfo(logger.Fields{Flags: flags}))
+			return nil, syscall.ESTALE
 		}
 		if err := file.checkDiskSpace(); err != nil {
 			return nil, err

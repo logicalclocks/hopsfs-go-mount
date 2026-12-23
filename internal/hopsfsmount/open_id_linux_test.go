@@ -576,6 +576,32 @@ func TestALookupThatFailsDuringTheFirstWrite(t *testing.T) {
 	})
 }
 
+// The kernel sends a CREATE for a name that its lookup did not find. The open file that had the name
+// got it back in between, so the kernel has to look again, and the file is not touched.
+func TestACreateOfANameThatAnOpenFileGotBack(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		require.True(e.t, file.Register())
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(e.t, err)
+		inode := file.attrs().Inode
+		require.NoError(e.t, e.ext.Rename(path.Join(e.dir, "f"), path.Join(e.dir, "away")))
+		_, err = e.stat(file)
+		require.NoError(e.t, err)
+		_, err = e.root.Lookup(ctx, "f")
+		require.Equal(e.t, syscall.ENOENT, err)
+		require.NoError(e.t, e.ext.Rename(path.Join(e.dir, "away"), path.Join(e.dir, "f")))
+		require.NoError(e.t, e.write(h, "new"))
+		_, _, err = e.root.Create(ctx, &fuse.CreateRequest{Name: "f", Mode: 0644, Flags: fuse.OpenReadWrite | fuse.OpenCreate}, &fuse.CreateResponse{})
+		require.Equal(e.t, syscall.ESTALE, err)
+		assert.True(e.t, e.lookup("f") == file, "the name is not the open file's")
+		assert.Equal(e.t, inode, file.attrs().Inode)
+		e.close(h)
+		same(e.t, "new"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
 // Another client saves over the same file before its first write. The write is refused, and the name
 // is the new file's.
 func TestARefusedFirstWriteLeavesTheNameToTheNewFile(t *testing.T) {
