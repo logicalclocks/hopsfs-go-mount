@@ -114,18 +114,35 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		return err
 	}
 
-	nw, err := fh.File.fileProxy.WriteAt(req.Data, req.Offset)
+	offset := req.Offset
+	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0 {
+		// The kernel puts an append at the end it knows, which another client may have moved.
+		info, err := lrwfp.localFile.Stat()
+		if err != nil {
+			logger.Error("Failed to find the end of the staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
+			return err
+		}
+		offset = info.Size()
+	}
+	nw, err := fh.File.fileProxy.WriteAt(req.Data, offset)
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)
 	if err != nil {
+		fh.File.loadedBase = nil // part of the data may be in the copy
 		logger.Error("Failed to write to staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
+	}
+
+	if offset != req.Offset && fh.File.FileSystem.invalidateData != nil {
+		// The kernel has these bytes in its page at the end it knew. It holds that page until this
+		// request is answered, so the pages go after it.
+		go fh.File.FileSystem.invalidateData(fh.File)
 	}
 
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
 
-	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: req.Offset}))
+	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: offset}))
 	return nil
 }
 
@@ -174,7 +191,10 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 
 	//close the file handle if it is the last handle
 	fh.File.InvalidateMetadataCache()
-	fh.File.RemoveHandle(fh)
+	if fh.File.RemoveHandle(fh) {
+		// Changes that HopsFS refused went with the copy. Left set, the mark has the close of a later reader upload its own copy.
+		fh.File.isDirty = false
+	}
 
 	if w := fh.File.pendingDFSWriter; w != nil && fh.File.countActiveHandles() == 0 {
 		fh.File.pendingDFSWriter = nil

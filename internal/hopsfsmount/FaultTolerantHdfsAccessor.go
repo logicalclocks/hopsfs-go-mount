@@ -4,6 +4,7 @@ package hopsfsmount
 
 import (
 	"os"
+	"time"
 
 	"github.com/colinmarc/hdfs/v2"
 )
@@ -162,6 +163,19 @@ func (fta *FaultTolerantHdfsAccessor) Rename2(oldPath string, newPath string, op
 	for {
 		err := fta.Impl.Rename2(oldPath, newPath, options)
 		if IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("[%s] Rename to %s: %s", oldPath, newPath, err) {
+			return err
+		} else if needsReconnect(err) {
+			fta.Impl.Close()
+		}
+	}
+}
+
+// Chtimes file or directory
+func (fta *FaultTolerantHdfsAccessor) Chtimes(path string, mtime time.Time) error {
+	op := fta.RetryPolicy.StartOperation()
+	for {
+		err := fta.Impl.Chtimes(path, mtime)
+		if IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Chtimes [%s] to [%s]: %s", path, mtime, err) {
 			return err
 		} else if needsReconnect(err) {
 			fta.Impl.Close()
