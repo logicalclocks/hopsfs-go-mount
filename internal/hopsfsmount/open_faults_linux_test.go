@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"bazil.org/fuse"
 	"github.com/stretchr/testify/assert"
@@ -110,4 +111,36 @@ func TestALateCloseDoesNotFillTheNextFile(t *testing.T) {
 		e.close(next)
 		assert.Empty(t, e.onHopsFS("f"))
 	})
+}
+
+// Another client renames the file while a program here writes it, and makes one of the same size under
+// its name. The mount takes neither the status of that file for its own nor its name for a time that the
+// program set: a later read here gets the other client's bytes.
+func TestAnUploadIsNotTakenForAnotherClientsFile(t *testing.T) {
+	for _, timeSet := range []bool{false, true} {
+		t.Run(fmt.Sprintf("timeSet=%v", timeSet), func(t *testing.T) {
+			withNodes(t, true, func(e *nodeEnv, size int) {
+				ours, theirs := strings.Repeat("1", size), strings.Repeat("2", size)
+				h := e.create("state")
+				require.NoError(t, e.write(h, ours))
+				if timeSet {
+					set := &fuse.SetattrRequest{Valid: fuse.SetattrMtime, Mtime: time.Unix(1e9, 0)}
+					require.NoError(t, h.File.Setattr(ctx, set, &fuse.SetattrResponse{}))
+				}
+				require.NoError(t, e.ext.Rename(path.Join(e.dir, "state"), path.Join(e.dir, "state.1")))
+				e.put("state", theirs)
+				before, err := e.ext.Stat(path.Join(e.dir, "state"))
+				require.NoError(t, err)
+				e.close(h)
+				same(t, ours, e.onHopsFS("state.1"), "state.1 on HopsFS")
+				after, err := e.ext.Stat(path.Join(e.dir, "state"))
+				require.NoError(t, err)
+				assert.Equal(t, before.ModTime(), after.ModTime(), "the time of the other client's file")
+				r, err := e.open(e.lookup("state"), fuse.OpenReadOnly)
+				require.NoError(t, err)
+				same(t, theirs, e.read(r, size), "a read of state here")
+				e.close(r)
+			})
+		})
+	}
 }

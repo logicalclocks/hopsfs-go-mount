@@ -182,7 +182,7 @@ func (e *openEnv) fileID(name string) uint64 {
 }
 
 // A keeps the deleted file open while B still writes the new one: A's close leaves B's file alone.
-// HopsFS would complete B's file by its path, and B's close would have to make it once more.
+// By its path HopsFS would complete B's file, and B's close would have to make it once more.
 func TestACloseOfADeletedFileLeavesTheNewOneOpen(t *testing.T) {
 	withOpenEnv(t, func(t *testing.T, e *openEnv) {
 		a := e.openChanged("f", false)

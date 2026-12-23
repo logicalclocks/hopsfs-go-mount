@@ -322,14 +322,16 @@ func (file *FileINode) flushToDFS(operation string) error {
 		// If there's a pending writer from file creation (e.g. touch or empty file),
 		// close it synchronously here in Flush (not in async Release) to ensure the
 		// file is complete in HDFS before any subsequent rename/read operations.
-		if file.pendingDFSWriter != nil {
-			err := file.pendingDFSWriter.Close()
+		if w := file.pendingDFSWriter; w != nil {
+			err := w.Close()
 			file.pendingDFSWriter = nil
 			if err != nil {
 				logger.Error("Failed to close pending DFS writer during flush", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 				return err
 			}
-			file.storeSetMtime(operation)
+			if file.setMtime != nil {
+				file.statusAfterUpload(operation, w)
+			}
 		}
 		logger.Info("Upload to DFS. Ignoring request as no data has changed", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
@@ -367,16 +369,34 @@ func (file *FileINode) flushToDFS(operation string) error {
 	}
 }
 
-// storeSetMtime gives the file in HopsFS the time a program set while its writes were still local.
+// statusAfterUpload asks HopsFS for the status of the file that w has ended, and gives the file the
+// time that a program set while its writes were still local. Both calls go by name. When another client
+// has given the name to another file meanwhile, there is no status, and that file keeps its time.
 // Must be called with dataMutex held
-func (file *FileINode) storeSetMtime(operation string) {
-	if file.setMtime == nil {
-		return
-	}
-	if err := file.FileSystem.getDFSConnector().Chtimes(file.AbsolutePath(), *file.setMtime); err != nil {
-		logger.Warn("Failed to set the file's time after upload", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-	}
+func (file *FileINode) statusAfterUpload(operation string, w HdfsWriter) *Attrs {
+	mtime := file.setMtime
 	file.setMtime = nil
+	if StagingCache == nil && mtime == nil {
+		return nil
+	}
+	absPath := file.AbsolutePath()
+	landed, err := file.FileSystem.getDFSConnector().Stat(absPath)
+	if err != nil {
+		logger.Warn("Failed to stat file after upload, mtime may be stale", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+		return nil
+	}
+	if id := w.FileID(); id != 0 && id != landed.FileID {
+		logger.Warn("Another client gave the file's name to another file during the upload", file.logInfo(logger.Fields{Operation: operation}))
+		return nil
+	}
+	if mtime != nil {
+		if err := file.FileSystem.getDFSConnector().Chtimes(absPath, *mtime); err != nil {
+			logger.Warn("Failed to set the file's time after upload", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+		} else {
+			landed.Mtime = mtime.Truncate(time.Millisecond) // as HopsFS keeps it
+		}
+	}
+	return &landed
 }
 
 // Single flush attempt to DFS
@@ -474,23 +494,15 @@ func (file *FileINode) flushAttempt(operation string) error {
 
 	file.updateAttrs(func(attrs *Attrs) { attrs.Size = written })
 
-	file.storeSetMtime(operation)
-
-	// Stat the file to get the server-assigned mtime after upload
-	// This is needed for cache validation on subsequent reads
-	file.loadedBase = nil
-	if StagingCache != nil {
-		upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
-		if err != nil {
-			logger.Warn("Failed to stat file after upload, mtime may be stale", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-		} else {
-			file.updateAttrs(func(attrs *Attrs) {
-				attrs.Mtime = upstreamInfo.Mtime
-				attrs.Size = upstreamInfo.Size
-				attrs.FileID = upstreamInfo.FileID
-			})
-			file.loadedBase = &upstreamInfo
-		}
+	// The server-assigned mtime is needed for cache validation on subsequent reads. Without a status
+	// the local copy is not kept.
+	file.loadedBase = file.statusAfterUpload(operation, w)
+	if landed := file.loadedBase; landed != nil {
+		file.updateAttrs(func(attrs *Attrs) {
+			attrs.Mtime = landed.Mtime
+			attrs.Size = landed.Size
+			attrs.FileID = landed.FileID
+		})
 	}
 
 	return nil
