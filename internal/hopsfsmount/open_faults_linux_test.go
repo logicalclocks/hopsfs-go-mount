@@ -421,6 +421,62 @@ func TestAWriteThroughAMapAfterTheCloseLands(t *testing.T) {
 	})
 }
 
+// halfReader reads the file on HopsFS and ends half way, as when the connection ends.
+type halfReader struct {
+	*HdfsReader
+	left int64
+}
+
+func (r *halfReader) Read(b []byte) (int, error) {
+	if r.left == 0 {
+		return 0, io.EOF
+	}
+	n, err := r.HdfsReader.Read(b[:min(int64(len(b)), r.left)])
+	r.left -= int64(n)
+	return n, err
+}
+
+type halfAccessor struct {
+	HdfsAccessor
+	halve atomic.Bool
+}
+
+func (h *halfAccessor) OpenRead(p string) (ReadSeekCloser, error) {
+	r, err := h.HdfsAccessor.OpenRead(p)
+	if err == nil && h.halve.Load() {
+		hr := r.(*HdfsReader)
+		return &halfReader{HdfsReader: hr, left: hr.Size() / 2}, nil
+	}
+	return r, err
+}
+
+// The copy that a write is made in ends early. The program gets the error, and HopsFS keeps the file.
+func TestACopyThatEndsEarlyIsNoFile(t *testing.T) {
+	for _, staging := range []bool{true, false} { // copied at the open, or at the first write
+		t.Run(fmt.Sprintf("staging=%v", staging), func(t *testing.T) {
+			withNodes(t, staging, func(e *nodeEnv, size int) {
+				half := &halfAccessor{HdfsAccessor: e.acc.HdfsAccessor}
+				e.acc.HdfsAccessor = half
+				old := strings.Repeat("o", size)
+				e.put("f", old)
+				file := e.lookup("f")
+				half.halve.Store(staging)
+				h, err := e.open(file, fuse.OpenReadWrite)
+				if !staging {
+					require.NoError(t, err)
+					half.halve.Store(true)
+					err = e.write(h, "NEW")
+				}
+				assert.Equal(t, syscall.EIO, err)
+				if h != nil {
+					e.close(h)
+				}
+				same(t, old, e.onHopsFS("f"), "f on HopsFS")
+			})
+		})
+	}
+}
+
 // HopsFS refuses a delete plainly, and another client has saved the file before. The program that holds
 // the file open closes it, and its save lands: only a delete that HopsFS made may drop it.
 func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
