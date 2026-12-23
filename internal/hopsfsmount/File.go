@@ -55,6 +55,8 @@ type FileINode struct {
 	newToKernel      atomic.Bool   // an open took another client's file, and the kernel has not asked for its size since
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
+	changedHere      atomic.Bool   // the staging copy has had writes of this mount
+	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
 	owed             bool          // a write came after the last flush began (protected by dataMutex)
 	setMtime         *time.Time    // time a program set on a file with unflushed writes, stored after the upload (protected by dataMutex)
 	toldSize         atomic.Uint64 // the size the kernel was told last
@@ -260,6 +262,7 @@ func (file *FileINode) closeStaging() {
 			}
 		}
 		file.fileProxy = nil
+		file.changedHere.Store(false)
 		file.letGo()
 		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
 		// a successful flush clears it, and Release after the last handle, which both hold dataMutex
@@ -307,6 +310,7 @@ func (file *FileINode) closePendingWriter() {
 func (file *FileINode) markDirty() {
 	file.isDirty = true
 	file.owed = true
+	file.changedHere.Store(true)
 	file.setMtime = nil
 	now := file.FileSystem.Clock.Now()
 	file.updateAttrs(func(attrs *Attrs) { attrs.Mtime = now })
@@ -894,6 +898,10 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 			file.leaveFolder()
 			return nil, syscall.ESTALE // see takeOpened and keepName
 		}
+		if file.fileProxy != nil && file.savedByAnother() {
+			file.leaveFolder()
+			return nil, syscall.ESTALE // the kernel looks the name up again and gets a new node
+		}
 		if file.fileProxy != nil {
 			if readable {
 				if err := file.checkReadAccess(file.AbsolutePath()); err != nil {
@@ -937,6 +945,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
+			file.sharedUntil = file.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)
 		}
 	}
 
@@ -969,6 +978,44 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *At
 		file.newToKernel.Store(true)
 	}
 	return nil
+}
+
+// savedByAnother reports whether another client has saved or deleted the file whose copy its open
+// handles share, so that an open has to get a node of its own. It asks HopsFS once in the time that
+// attributes live. A handle that may write keeps every open on its copy, also before its first write:
+// a delete or a rename here finds the file by its node in the folder, and with two nodes its close
+// would write over what the others see. Caller holds fileHandleMutex.
+func (file *FileINode) savedByAnother() bool {
+	now := file.FileSystem.Clock.Now()
+	if file.unlinked.Load() || file.changedHere.Load() || !now.After(file.sharedUntil) {
+		return false
+	}
+	for _, h := range file.activeHandles {
+		if !h.fileFlags.IsReadOnly() {
+			return false
+		}
+	}
+	var held Attrs
+	switch p := file.fileProxy.(type) {
+	case *RemoteROFileProxy:
+		held = statusOf(p.hdfsReader)
+	case *LocalRWFileProxy:
+		if file.loadedBase != nil {
+			held = *file.loadedBase
+		}
+	}
+	if held.FileID == 0 {
+		return false
+	}
+	found, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
+	if err != nil {
+		return err == syscall.ENOENT
+	}
+	if found.FileID != held.FileID || found.Size != held.Size || !found.Mtime.Equal(held.Mtime) {
+		return true
+	}
+	file.sharedUntil = now.Add(CacheAttrsTimeDuration)
+	return false
 }
 
 // keepName reports whether the file has its name in its folder. A delete or a rename here finds the

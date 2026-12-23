@@ -336,6 +336,38 @@ func TestARefusedRenameLeavesTheOpenTarget(t *testing.T) {
 	})
 }
 
+// A program keeps a file open for reading. Another client saves it, or appends to it in place. A
+// program that opens the file after that reads what is there now, once attributes are too old.
+func TestAnOpenBesideAnOpenFileReadsTheNewVersion(t *testing.T) {
+	for name, with := range map[string]func(*testing.T, func(*testing.T, *openEnv)){"stagingCache": withPageCache, "remote": withPageCacheOnly} {
+		for _, change := range []string{"saved", "appended"} {
+			t.Run(name+" "+change, func(t *testing.T) {
+				setForTest(t, &CacheAttrsTimeDuration, time.Second)
+				with(t, func(t *testing.T, e *openEnv) {
+					old := strings.Repeat("row 0\n", 100)
+					e.saveRemote("log", old)
+					held, err := os.Open(e.local("log"))
+					require.NoError(t, err)
+					defer held.Close()
+					_, err = io.Copy(io.Discard, held)
+					require.NoError(t, err)
+					if change == "saved" {
+						e.saveRemote("log", old+"row 1\n")
+					} else {
+						w, err := e.ext.Append(e.remote("log"))
+						require.NoError(t, err)
+						_, err = io.WriteString(w, "row 1\n")
+						require.NoError(t, err)
+						require.NoError(t, w.Close())
+					}
+					time.Sleep(CacheAttrsTimeDuration + 100*time.Millisecond)
+					same(t, old+"row 1\n", e.readOnly("log"), "the first open after that reads")
+				})
+			})
+		}
+	}
+}
+
 // A save through the mount never takes the name away: another client that looks for the file in the
 // middle of it finds one.
 func TestASaveKeepsTheNameOnHopsFS(t *testing.T) {
@@ -436,6 +468,53 @@ func TestASaveOverAFileThatAnotherClientHasOpen(t *testing.T) {
 				e.close(h)
 				assert.Less(t, time.Since(start), 5*time.Second, "the close")
 				same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+			})
+		})
+	}
+}
+
+// A handle opened for reading and writing that has not written yet keeps every open on its file, so a
+// delete here finds it, and what it writes after that does not come back.
+func TestAHandleThatMayWriteKeepsTheNode(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		old := strings.Repeat("o", size)
+		e.put("f", old)
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(t, err)
+		e.put("f", strings.Repeat("s", size+1))
+		file.sharedUntil = time.Time{}
+		beside, err := e.open(file, fuse.OpenReadOnly)
+		require.NoError(t, err)
+		same(t, old, e.read(beside, size), "the open beside it reads")
+		require.NoError(t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+		require.NoError(t, e.write(h, "NEW"))
+		e.close(beside)
+		e.close(h)
+		assert.Empty(t, e.names())
+	})
+}
+
+// Opens beside a reader ask HopsFS once in the time that attributes live, and share its copy while the
+// file has not changed.
+func TestOpensBesideAReaderAskOnce(t *testing.T) {
+	for _, staging := range []bool{true, false} {
+		t.Run(fmt.Sprintf("staging=%v", staging), func(t *testing.T) {
+			withNodes(t, staging, func(e *nodeEnv, size int) {
+				e.put("f", strings.Repeat("o", size))
+				file := e.lookup("f")
+				h, err := e.open(file, fuse.OpenReadOnly)
+				require.NoError(t, err)
+				defer e.close(h)
+				file.sharedUntil = time.Time{}
+				e.acc.stats.Store(0)
+				start := time.Now()
+				for i := 0; i < 20; i++ {
+					b, err := e.open(file, fuse.OpenReadOnly)
+					require.NoError(t, err)
+					e.close(b)
+				}
+				assert.LessOrEqual(t, e.acc.stats.Load(), 1+int32(time.Since(start)/CacheAttrsTimeDuration), "calls to HopsFS")
 			})
 		})
 	}
