@@ -349,6 +349,7 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	}
 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
+	defer dir.startChange(req.Name)()
 	file, _ := dir.getChildInode(Remove, req.Name).(*FileINode)
 	locked := file != nil && file.lockForUnlink()
 	if locked {
@@ -510,6 +511,8 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	// Inspect local caches only — do not stat the backend before the rename. The backend
 	// validates src existence as part of the rename RPC, and a pre-rename Lookup risks a
 	// false negative if a stale negative-cache entry exists for oldName.
+	defer srcParent.startChange(oldName)()
+	defer dstDir.startChange(newName)()
 	srcInode := srcParent.getChildInode(operationName, oldName)
 	dstInode := dstDir.getChildInode(operationName, newName)
 

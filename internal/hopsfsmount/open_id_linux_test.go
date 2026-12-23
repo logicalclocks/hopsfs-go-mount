@@ -36,6 +36,7 @@ type hookedAccessor struct {
 	HdfsAccessor
 	beforeOpen, afterOpen, afterRename, afterList atomic.Pointer[func()]
 	beforeStat                                    atomic.Pointer[func() error]
+	beforeChange                                  atomic.Pointer[func()] // once, right before a delete or a rename
 	stats                                         atomic.Int32
 	onCheck                                       atomic.Pointer[func(p string, answered bool)] // around each access check
 }
@@ -70,7 +71,17 @@ func (h *hookedAccessor) CheckAccess(p string, mode os.FileMode) error {
 	return err
 }
 
+func (h *hookedAccessor) Remove(p string) error {
+	if hook := h.beforeChange.Swap(nil); hook != nil {
+		(*hook)()
+	}
+	return h.HdfsAccessor.Remove(p)
+}
+
 func (h *hookedAccessor) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
+	if hook := h.beforeChange.Swap(nil); hook != nil {
+		(*hook)()
+	}
 	err := h.HdfsAccessor.Rename2(oldPath, newPath, options)
 	if hook := h.afterRename.Swap(nil); hook != nil && err == nil {
 		(*hook)()
@@ -551,6 +562,42 @@ func TestAChangeDuringTheFirstWriteInAMovedFolder(t *testing.T) {
 				assert.ErrorIs(e.t, err, os.ErrNotExist, "f on HopsFS")
 				if c.change == "renamed" {
 					same(e.t, "new"+strings.Repeat("o", size-3), e.onHopsFS("away/h"), "h on HopsFS")
+				}
+			})
+		})
+	}
+}
+
+// A delete or a rename of the same file's name is on its way to HopsFS when the first write starts. It
+// has not found the file, so the write is refused, and the close changes nothing on HopsFS.
+func TestAFirstWriteDuringAChangeInAMovedFolder(t *testing.T) {
+	for _, change := range []string{"deleted", "renamed", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				dir, _, h := e.openInMovedFolder(size)
+				e.put("away/g", "content of g")
+				write := func() { assert.Equal(e.t, syscall.ESTALE, e.write(h, "new")) }
+				e.acc.beforeChange.Store(&write)
+				var err error
+				switch change {
+				case "deleted":
+					err = dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
+				case "renamed":
+					err = dir.Rename(ctx, &fuse.RenameRequest{OldName: "f", NewName: "h"}, dir)
+				case "replaced":
+					err = dir.Rename(ctx, &fuse.RenameRequest{OldName: "g", NewName: "f"}, dir)
+				}
+				require.NoError(e.t, err)
+				assert.Error(e.t, e.write(h, "new"), "a write after the change")
+				e.close(h)
+				if change == "replaced" {
+					same(e.t, "content of g", e.onHopsFS("away/f"), "f on HopsFS")
+					return
+				}
+				_, err = e.ext.Stat(path.Join(e.dir, "away/f"))
+				assert.ErrorIs(e.t, err, os.ErrNotExist, "f on HopsFS")
+				if change == "renamed" {
+					same(e.t, strings.Repeat("o", size), e.onHopsFS("away/h"), "h on HopsFS")
 				}
 			})
 		})

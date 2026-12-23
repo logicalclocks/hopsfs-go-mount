@@ -20,7 +20,8 @@ type baseDirNode struct {
 	attrCache                          // Cached attributes and parent directory
 	children      map[string]fs.Node   // Cached directory entries
 	negativeCache map[string]time.Time // Caches "not found" results: name -> expiry time
-	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache
+	changing      map[string]bool      // names that a delete or a rename on its way to HopsFS takes or gives: see startChange
+	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache/changing
 	dirMutex      sync.Mutex           // One read or write operation on a directory at a time
 	writeAccess   passedCheck
 	trackedNode
@@ -116,12 +117,33 @@ func (dir *baseDirNode) removeAndRetire(name string, node fs.Node) bool {
 	return true
 }
 
-// putBack files node under name again, unless another node has the name or a delete here took it.
+// startChange says that a delete or a rename here changes what name is for, until end is called. The
+// caller starts it before it looks for the file: one that left its folder, which it cannot find, does
+// not get the name back meanwhile (putBack). Its close would bring back what the change took away.
+func (dir *baseDirNode) startChange(name string) (end func()) {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if dir.changing == nil {
+		dir.changing = make(map[string]bool)
+	}
+	dir.changing[name] = true
+	return func() {
+		dir.lockChildrenMutex()
+		defer dir.unlockChildrenMutex()
+		if delete(dir.changing, name); len(dir.changing) == 0 {
+			dir.changing = nil
+		}
+	}
+}
+
+// putBack files node under name again, unless another node has the name, a delete here took it, or a
+// change of the name is on its way.
 func (dir *baseDirNode) putBack(name string, node *FileINode) bool {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
-	if other, ok := dir.children[name]; ok && other != fs.Node(node) || node.unlinked.Load() {
+	if other, ok := dir.children[name]; ok && other != fs.Node(node) || node.unlinked.Load() || dir.changing[name] {
 		return false
 	}
 	if dir.children == nil {

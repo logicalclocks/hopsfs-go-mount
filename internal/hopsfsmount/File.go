@@ -1036,7 +1036,8 @@ func (file *FileINode) savedByAnother() bool {
 
 // keepName reports whether the file has its name in its folder. A delete or a rename here finds the
 // file by that name, to keep its close from writing there. So a file that left its folder gets its
-// name back for a write, which then asks HopsFS for it, or takes no write when another node has it.
+// name back for a write, which then asks HopsFS for it. It takes no write when another node has the
+// name, or while a delete or a rename of the name is on its way.
 func (file *FileINode) keepName() bool {
 	if !file.hasLeft() {
 		return true
