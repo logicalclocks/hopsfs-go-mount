@@ -268,8 +268,7 @@ func (file *FileINode) closeStaging() {
 
 // unlinkWait bounds how long a delete of a file, or a rename over it, waits for a close of it that
 // is uploading: the folder's lookups wait too. Past it the change goes on, and that close finds the
-// mark before its next attempt. The attempt already running can still bring the file back, or end a
-// file made there since, as HopsFS completes a file by path.
+// mark before its next attempt. The attempt already running can still bring the file back.
 const unlinkWait = 5 * time.Second
 
 // lockForUnlink takes dataMutex for a delete of the file, or a rename over it: held until the file
@@ -292,8 +291,7 @@ func (file *FileINode) unlink(locked bool) {
 }
 
 // closePendingWriter ends the writer a new file keeps from its create, once HopsFS deleted or
-// replaced the file: a refused change must leave it to the file's close. HopsFS completes a file by
-// path, so it runs before this mount can make another file there. Caller holds dataMutex.
+// replaced the file: a refused change must leave it to the file's close. Caller holds dataMutex.
 func (file *FileINode) closePendingWriter() {
 	if w := file.pendingDFSWriter; w != nil {
 		file.pendingDFSWriter = nil
@@ -349,6 +347,9 @@ func (file *FileINode) flushToDFS(operation string) error {
 		logger.Debug("Flush Attempt", file.logInfo(logger.Fields{Operation: operation}))
 		err := file.flushAttempt(operation)
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
+		if err != nil && file.unlinked.Load() {
+			continue // refused as the file is gone: a reconnect would only cut the writers of other files
+		}
 		if err == io.EOF || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Flush() %s", err) {
 			if err == nil {
 				// Clear dirty flag on success (protected by dataMutex)
