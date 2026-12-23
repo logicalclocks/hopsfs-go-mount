@@ -777,3 +777,95 @@ func TestASaveHereDoesNotHideTheNextOne(t *testing.T) {
 		assert.Equal(t, "row 0\nrow 1\nrow 2\nrow 3\n", e.readRemote("log"), "log on HopsFS")
 	})
 }
+
+// Another client has moved f to g and made a new f. A rename of f to g that HopsFS refuses is not taken
+// for one that it made: g still has the file that the mount knew as f.
+func TestARefusedRenameOfAFileThatMovedIsRefused(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		changed, next := strings.Repeat("n", size), strings.Repeat("s", size)
+		e.put("f", strings.Repeat("o", size))
+		r, err := e.open(e.lookup("f"), fuse.OpenReadOnly)
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.ext.Rename(path.Join(e.dir, "f"), path.Join(e.dir, "g")))
+		e.put("f", next)
+		w, err := e.open(e.lookup("g"), fuse.OpenReadWrite)
+		require.NoError(e.t, err)
+		require.NoError(e.t, e.write(w, changed))
+		assert.Error(e.t, e.root.Rename2(ctx, &fuse.Rename2Request{OldName: "f", NewName: "g", Flags: fuse.RENAME_NOREPLACE}, e.root))
+		e.close(w)
+		e.close(r)
+		same(e.t, changed, e.onHopsFS("g"), "g on HopsFS")
+		same(e.t, next, e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
+// A rename of a file with no changes does not wait for a read of it.
+func TestARenameDoesNotWaitForAReader(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadOnly)
+		require.NoError(e.t, err)
+		file.lockData() // as a read does until HopsFS answers
+		start := time.Now()
+		err = e.root.Rename(ctx, &fuse.RenameRequest{OldName: "f", NewName: "g"}, e.root)
+		took := time.Since(start)
+		file.unlockData()
+		require.NoError(e.t, err)
+		assert.Less(e.t, took, unlinkWait)
+		e.close(h)
+	})
+}
+
+func truncatePath(file *FileINode, size uint64) error {
+	return file.Setattr(ctx, &fuse.SetattrRequest{Valid: fuse.SetattrSize, Size: size}, &fuse.SetattrResponse{})
+}
+
+// A program maps a file and closes it, and the file is truncated by its path. The release uploads that.
+func TestATruncateOfAFileThatOnlyAMapHoldsLands(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(e.t, err)
+		require.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}))
+		require.NoError(e.t, truncatePath(file, 10))
+		require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+		assert.Equal(e.t, strings.Repeat("o", 10), e.onHopsFS("f"))
+	})
+}
+
+// A truncate by path that waits for the upload of the last release finds no copy any more, and says so.
+func TestATruncateDuringTheLastReleaseIsAnError(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		hooks := e.uploadHooks()
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadWrite)
+		require.NoError(e.t, err)
+		require.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}))
+		require.NoError(e.t, e.write(h, "NEW")) // through a map
+		truncated := make(chan any, 1)
+		hook := func() {
+			go func() {
+				defer func() {
+					if p := recover(); p != nil {
+						truncated <- p
+					}
+				}()
+				truncated <- truncatePath(file, 10)
+			}()
+			time.Sleep(500 * time.Millisecond)
+		}
+		hooks.beforeComplete.Store(&hook)
+		require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+		assert.Equal(e.t, syscall.EIO, <-truncated)
+		same(e.t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
+// HopsFS says that a block is not stored yet. That is an answer, and the connection works.
+func TestAnAnswerOfTheNamenodeKeepsTheConnection(t *testing.T) {
+	assert.False(t, needsReconnect(uploadError(&os.PathError{Op: "close", Path: "/f", Err: syscall.EPROTO})))
+	assert.True(t, needsReconnect(uploadError(io.ErrUnexpectedEOF)))
+}

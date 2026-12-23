@@ -1116,6 +1116,10 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 		upgrade = false
 	} else if _, ok := file.fileProxy.(*RemoteROFileProxy); ok {
 		upgrade = true
+	} else if file.fileProxy == nil {
+		// A truncate by path waited for the release of the last handle. Not ESTALE: the kernel would
+		// try again, find no handle, and tell the program that the file is truncated.
+		return syscall.EIO
 	} else {
 		logger.Panic("Unrecognized remote file proxy", nil)
 	}

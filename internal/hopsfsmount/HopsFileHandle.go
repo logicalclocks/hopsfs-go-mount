@@ -20,7 +20,7 @@ type FileHandle struct {
 	fileFlags         fuse.OpenFlags // flags used to creat the file
 	tatalBytesRead    int64
 	totalBytesWritten int64
-	owes              int    // File.flushes + 1 at the last write: no close or fsync has begun since then (protected by File.dataMutex)
+	owes              int    // File.flushes + 1 at the last write or truncate: no close or fsync has begun since then (protected by File.dataMutex)
 	fhID              uint64 // file handle id. for debugging only
 }
 
@@ -62,6 +62,7 @@ func (fh *FileHandle) Truncate(size int64) error {
 
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
+	fh.owes = fh.File.flushes + 1
 
 	logger.Info("Truncated file", fh.logInfo(logger.Fields{Operation: Truncate, Bytes: size}))
 	return nil

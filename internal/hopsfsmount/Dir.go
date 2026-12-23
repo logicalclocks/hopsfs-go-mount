@@ -517,7 +517,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	dstInode := dstDir.getChildInode(operationName, newName)
 
 	moved, _ := srcInode.(*FileINode)
-	if moved != nil && moved.lockForUnlink() {
+	if moved != nil && moved.changedHere.Load() && moved.lockForUnlink() {
 		defer moved.unlockData() // a close of it ends before the rename, or starts under the new name
 	}
 	replaced, _ := dstInode.(*FileINode)
@@ -591,15 +591,20 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	return nil
 }
 
-// hasMoved reports whether HopsFS has node at newPath, after a rename that failed: HopsFS can have made
-// the change, and its answer was lost.
+// hasMoved reports whether HopsFS has node at newPath and nothing at oldPath, after a rename that failed:
+// HopsFS can have made the change, and its answer was lost. With a file at oldPath another client may have
+// moved node before, and HopsFS refused this rename.
 func (dir *DirINode) hasMoved(node fs.Node, oldPath, newPath string) bool {
 	attrs, ok := nodeAttrs(node)
 	if !ok || attrs.FileID == 0 || oldPath == newPath {
 		return false
 	}
 	now, err := dir.FileSystem.getDFSConnector().Stat(newPath)
-	return err == nil && now.FileID == attrs.FileID
+	if err != nil || now.FileID != attrs.FileID {
+		return false
+	}
+	_, err = dir.FileSystem.getDFSConnector().Stat(oldPath)
+	return err == syscall.ENOENT
 }
 
 // isGone reports whether HopsFS has nothing at absPath, after a delete that failed with failure. Another

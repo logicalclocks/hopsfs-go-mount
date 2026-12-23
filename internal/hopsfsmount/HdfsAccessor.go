@@ -446,12 +446,13 @@ func isNonRetriableError(err error) bool {
 // client is rebuilt before the next attempt. EBUSY is the client's word for a
 // path under a subtree operation after its own retries: the namenode answered
 // over a healthy connection, so the client stays, and with it the readers
-// sharing its connection. The same goes for an upload that the namenode refused.
+// sharing its connection. The same goes for an upload that the namenode refused,
+// and for EPROTO, its answer when a block is not stored often enough yet.
 // Matched without translating the error again, which would log an unrecognized
 // failure a second time.
 func needsReconnect(err error) bool {
 	var refused refusedError
-	return !errors.Is(err, syscall.EBUSY) && !errors.As(err, &refused)
+	return !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.EPROTO) && !errors.As(err, &refused)
 }
 
 // Creates a directory
