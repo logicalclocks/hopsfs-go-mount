@@ -97,6 +97,15 @@ func (dir *baseDirNode) removeChildIfSame(name string, node fs.Node) bool {
 	return false
 }
 
+// removeAndRetire is removeChildIfSame for a node whose name is no longer its own.
+func (dir *baseDirNode) removeAndRetire(name string, node fs.Node) bool {
+	removed := dir.removeChildIfSame(name, node)
+	if tn := trackedOf(node); removed && tn != nil {
+		dir.FileSystem.tracker.retire(tn)
+	}
+	return removed
+}
+
 func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
@@ -107,6 +116,10 @@ func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 // addOrUpdateChild returns the node cached under name with attrs applied,
 // creating it, with parent as its parent directory, when there is none of the
 // right type.
+//
+// attrs can be older than an open of the file: the listing or lookup was answered
+// before it. So a file that a reader holds stays under its name, whatever attrs
+// says, and its own next stat decides (refreshAttrsFromParent).
 //
 // listed marks a call from a directory listing, whose entries the kernel has
 // not asked for. A node it creates is unreferenced, and when the mount already
@@ -126,10 +139,8 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 			}
 		case *FileINode:
 			if !isDir && !n.is(nodeDead) {
-				if n.takeStatus(attrs) {
-					return node
-				}
-				dir.lookUpAgain(parent, name)
+				n.takeStatus(attrs)
+				return node
 			}
 		}
 		dir.deleteChildLocked(name)
@@ -257,6 +268,10 @@ func (dir *baseDirNode) lookUpAgain(parent Pather, name string) {
 // become a directory where self is a file, or the reverse, self is taken out
 // of the map so that the next lookup makes the right node.
 //
+// A file that a reader holds keeps its attributes when its name is gone or is
+// another file's, and leaves the map. A file's Attr and Open exclude each other,
+// so this answer is not older than the open.
+//
 // The stat runs beside renames, so its answer can be about a path that a
 // rename of self or of a directory above it is changing. Writing neither the
 // name nor an absent entry keeps the cost of such an answer to that one
@@ -274,27 +289,29 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: backendPath, Error: err})
 		// A rename of self can have filed another node under name since,
 		// which this answer is not about.
-		if dir.removeChildIfSame(name, self) {
-			if tn := trackedOf(self); tn != nil {
-				dir.FileSystem.tracker.retire(tn)
+		removed := dir.removeAndRetire(name, self)
+		if err == syscall.ENOENT && cache.keepsHeld(dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)) {
+			if removed {
+				dir.lookUpAgain(parent, name)
 			}
+			return nil
 		}
 		return err
 	}
-	if a.Mode.IsDir() != cache.attrs().Mode.IsDir() {
-		dir.removeChildIfSame(name, self)
-	}
+	wasDir := cache.attrs().Mode.IsDir()
 	// The name exists, whatever an earlier failed stat recorded.
 	dir.removeNegativeCacheEntry(name)
 	// a.Name is only the last element of backendPath, which a rename may have
 	// changed since: the node keeps the name it has.
-	if !cache.takeStatus(a) { // the name is another file's: the next stat or open by name is for that one
-		if dir.removeChildIfSame(name, self) {
-			if tn := trackedOf(self); tn != nil {
-				dir.FileSystem.tracker.retire(tn)
-			}
+	if cache.takeStatus(a) {
+		if a.Mode.IsDir() != wasDir {
+			dir.removeChildIfSame(name, self)
 		}
-		dir.lookUpAgain(parent, name)
+	} else {
+		cache.keepsHeld(a.Expires)
+		if dir.removeAndRetire(name, self) {
+			dir.lookUpAgain(parent, name)
+		}
 	}
 	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: a.Size,
 		IsDir: a.Mode.IsDir(), IsRegular: a.Mode.IsRegular()})

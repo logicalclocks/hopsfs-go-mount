@@ -35,6 +35,7 @@ import (
 // Valid lock acquisitions:
 //   - dataMutex (3) → fileHandleMutex (1)
 //   - fileMutex (2) → fileHandleMutex (1)
+//   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder)
 //   - any lock, a directory's included → attrMu (0)
 //   - Any lock alone
 //
@@ -228,7 +229,7 @@ func (file *FileINode) closeStaging() {
 			}
 		}
 		file.fileProxy = nil
-		file.hold(0)
+		file.letGo()
 		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
 		// isDirty should only be cleared by successful flush (which holds dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
@@ -829,7 +830,7 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				if localFile != nil {
-					if err := file.takeOpened(flags, known, file.loadedBase); err != nil {
+					if err := file.takeOpened(flags, known, file.loadedBase, false); err != nil {
 						localFile.Close()
 						return nil, err
 					}
@@ -848,11 +849,10 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 				opened := statusOf(reader)
-				if err := file.takeOpened(flags, known, &opened); err != nil {
+				if err := file.takeOpened(flags, known, &opened, true); err != nil {
 					reader.Close()
 					return nil, err
 				}
-				file.hold(opened.FileID)
 				fh.File.fileProxy = &RemoteROFileProxy{hdfsReader: reader, file: file}
 				logger.Info("Opened file, RO handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 			}
@@ -872,9 +872,9 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 // kernel looked up, opened what HopsFS said of the one that was opened: another client may have saved
 // over it in between. A handle that only reads takes the file that is there now, and Open tells the
 // kernel its size. One that writes would append at the old end before the kernel asks for that size,
-// so ESTALE has the kernel look the name up again, and that needs a new node. Caller holds
-// fileHandleMutex.
-func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *Attrs) error {
+// so ESTALE has the kernel look the name up again, and that needs a new node. held: a reader keeps the
+// file, since there is no local copy. Caller holds fileHandleMutex.
+func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *Attrs, held bool) error {
 	if opened == nil || opened.FileID == 0 {
 		return nil
 	}
@@ -883,12 +883,7 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *At
 		file.leaveFolder()
 		return err
 	}
-	file.updateAttrs(func(attrs *Attrs) {
-		attrs.Size, attrs.Mtime, attrs.FileID = opened.Size, opened.Mtime, opened.FileID
-		if err != nil {
-			attrs.Inode = opened.FileID
-		}
-	})
+	file.opened(opened, err != nil, held)
 	if err != nil {
 		file.newToKernel.Store(true)
 	}
@@ -898,8 +893,8 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *At
 // leaveFolder takes the node out of its folder, as its name is another file's now.
 func (file *FileINode) leaveFolder() {
 	name, parent := file.nameAndParent()
-	if dir := baseOf(parent); dir != nil && dir.removeChildIfSame(name, file) {
-		dir.FileSystem.tracker.retire(&file.trackedNode)
+	if dir := baseOf(parent); dir != nil {
+		dir.removeAndRetire(name, file)
 	}
 }
 
@@ -968,7 +963,7 @@ func (file *FileINode) upgradeHandleForWriting(me *FileHandle, operation string)
 
 		remoteROFileProxy.hdfsReader.Close() // close this read only handle
 		file.fileProxy = &LocalRWFileProxy{localFile: stagingFile, file: file}
-		file.hold(0)
+		file.letGo()
 		logger.Info("Open handle upgrade to support RW ", file.logInfo(logger.Fields{Operation: operation}))
 		return nil
 	}

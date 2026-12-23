@@ -3,7 +3,10 @@
 
 package hopsfsmount
 
-import "sync"
+import (
+	"sync"
+	"time"
+)
 
 // attrCache holds a node's cached attributes and its parent, which with the
 // attributes' Name give the node's path. It is embedded in FileINode and
@@ -26,17 +29,42 @@ func (c *attrCache) attrs() Attrs {
 	return c.attr
 }
 
-// hold says which file an open reader keeps, 0 for none.
-func (c *attrCache) hold(fileID uint64) {
+// letGo says that no reader keeps the file any more.
+func (c *attrCache) letGo() {
 	c.attrMu.Lock()
 	defer c.attrMu.Unlock()
-	c.held = fileID
+	c.held = 0
+}
+
+// opened sets what an open found: another file than the kernel looked up when other is set, and one
+// that a reader keeps when held is set.
+func (c *attrCache) opened(a *Attrs, other, held bool) {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	c.attr.Size, c.attr.Mtime, c.attr.FileID = a.Size, a.Mtime, a.FileID
+	if other {
+		c.attr.Inode = a.FileID
+	}
+	if held {
+		c.held = a.FileID
+	}
+}
+
+// keepsHeld reports whether a reader holds the file, whose name is gone or another file's. The node
+// then keeps its attributes until expires.
+func (c *attrCache) keepsHeld(expires time.Time) bool {
+	c.attrMu.Lock()
+	defer c.attrMu.Unlock()
+	if c.held == 0 {
+		return false
+	}
+	c.attr.Expires = expires
+	return true
 }
 
 // takeStatus sets the attributes to what HopsFS says of the file under the node's name, which keeps
 // its Name. When a reader holds another file, the node keeps that one's: the kernel would cut or pad
-// the reads at the new file's size. It reports whether the status was taken. A listing's status can
-// live longer than a stat's, so one that is not taken moves no expiry.
+// the reads at the new file's size. It reports whether the status was taken.
 func (c *attrCache) takeStatus(a Attrs) bool {
 	c.attrMu.Lock()
 	defer c.attrMu.Unlock()

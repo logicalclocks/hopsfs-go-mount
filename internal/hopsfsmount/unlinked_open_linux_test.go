@@ -334,8 +334,9 @@ func openTellsTheSize(t *testing.T, e *openEnv, change string, size int) {
 }
 
 // Another client saves over a file that a program reads. The program goes on with the whole file that it
-// opened, also once the kernel asked for the size again. The mount notices the new file then, and from
-// there on a stat and an open by name get that one, though the program still holds the old one.
+// opened, also once the kernel asked for the size again. The mount notices the new file then. The first
+// stat or open by name can still get the old one, and those after it get the new one, though the program
+// still holds the old one.
 func TestAHeldFileKeepsItsSize(t *testing.T) {
 	for _, pageCache := range []bool{false, true} {
 		for _, change := range []string{"longer", "shorter"} {

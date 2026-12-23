@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"bazil.org/fuse"
+	"bazil.org/fuse/fs"
 	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -28,10 +29,25 @@ import (
 
 // hookedAccessor runs beforeOpen once, right before the next open on HopsFS: the mount has
 // already chosen the path. It runs afterRename once, when HopsFS has made a rename and the mount
-// does not know it yet.
+// does not know it yet, and afterList once, when HopsFS has answered a listing and the mount has not
+// used the answer yet. stats counts the calls for a status.
 type hookedAccessor struct {
 	HdfsAccessor
-	beforeOpen, afterRename atomic.Pointer[func()]
+	beforeOpen, afterRename, afterList atomic.Pointer[func()]
+	stats                              atomic.Int32
+}
+
+func (h *hookedAccessor) Stat(p string) (Attrs, error) {
+	h.stats.Add(1)
+	return h.HdfsAccessor.Stat(p)
+}
+
+func (h *hookedAccessor) ReadDir(p string) ([]Attrs, error) {
+	list, err := h.HdfsAccessor.ReadDir(p)
+	if hook := h.afterList.Swap(nil); hook != nil && err == nil {
+		(*hook)()
+	}
+	return list, err
 }
 
 func (h *hookedAccessor) Rename2(oldPath, newPath string, options hdfs.RenameOptions) error {
@@ -89,9 +105,9 @@ func withNodes(t *testing.T, staging bool, fn func(e *nodeEnv, size int)) {
 			require.NoError(t, ext.Mkdir(dir, 0755))
 			t.Cleanup(func() { ext.RemoveAll(dir) })
 			acc := &hookedAccessor{HdfsAccessor: connect()}
-			fs, err := NewFileSystem([]HdfsAccessor{acc}, dir, []string{"*"}, false, false, NewDefaultRetryPolicy(WallClock{}), WallClock{})
+			filesystem, err := NewFileSystem([]HdfsAccessor{acc}, dir, []string{"*"}, false, false, NewDefaultRetryPolicy(WallClock{}), WallClock{})
 			require.NoError(t, err)
-			root, err := fs.Root()
+			root, err := filesystem.Root()
 			require.NoError(t, err)
 			fn(&nodeEnv{t: t, acc: acc, root: root.(*DirINode), dir: dir, ext: ext}, size)
 		})
@@ -147,6 +163,14 @@ func (e *nodeEnv) write(h *FileHandle, data string) error {
 func (e *nodeEnv) close(h *FileHandle) {
 	require.NoError(e.t, h.Flush(ctx, &fuse.FlushRequest{}))
 	require.NoError(e.t, h.Release(ctx, &fuse.ReleaseRequest{}))
+}
+
+// stat is the size that the mount gives once its cached attributes are too old.
+func (e *nodeEnv) stat(file *FileINode) (uint64, error) {
+	file.InvalidateMetadataCache()
+	var a fuse.Attr
+	err := file.Attr(ctx, &a)
+	return a.Size, err
 }
 
 func (e *nodeEnv) beforeNextOpen(hook func()) { e.acc.beforeOpen.Store(&hook) }
@@ -262,10 +286,9 @@ func TestAStatDuringARenameKeepsTheOpenFilesSize(t *testing.T) {
 		h, err := e.open(file, fuse.OpenReadOnly)
 		require.NoError(t, err)
 		stat := func() uint64 {
-			var a fuse.Attr
-			file.InvalidateMetadataCache()
-			require.NoError(t, file.Attr(ctx, &a))
-			return a.Size
+			size, err := e.stat(file)
+			require.NoError(t, err)
+			return size
 		}
 		var during uint64
 		hook := func() { during = stat() }
@@ -276,6 +299,109 @@ func TestAStatDuringARenameKeepsTheOpenFilesSize(t *testing.T) {
 		e.close(h)
 		assert.EqualValues(t, size+1000, e.lookup("f").attrs().Size, "the name is the new file's")
 	})
+}
+
+// HopsFS answers a listing. Then another client saves over a file in it, and a program here opens the
+// new one. The mount uses the listing's old answer after that, and the file is deleted or replaced
+// here before the program's close: the close brings nothing back.
+func TestAListingOlderThanTheOpenKeepsTheFilesNode(t *testing.T) {
+	for _, change := range []string{"deleted", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				saved := strings.Repeat("s", size+1)
+				e.put("f", strings.Repeat("o", size))
+				e.put("g", "content of g")
+				file := e.lookup("f")
+				var h *FileHandle
+				hook := func() {
+					e.put("f", saved)
+					_, err := e.stat(file)
+					require.NoError(t, err)
+					h, err = e.open(file, fuse.OpenReadWrite)
+					require.NoError(t, err)
+				}
+				e.acc.afterList.Store(&hook)
+				_, err := e.root.ReadDirAll(ctx)
+				require.NoError(t, err)
+				require.NoError(t, e.write(h, "new"))
+				if change == "deleted" {
+					require.NoError(t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+				} else {
+					e.rename("g", "f")
+				}
+				same(t, "new"+saved[3:], e.read(h, size+2), "the program reads")
+				e.close(h)
+				if change == "deleted" {
+					_, err = e.ext.Stat(path.Join(e.dir, "f"))
+					assert.ErrorIs(t, err, os.ErrNotExist, "f on HopsFS")
+				} else {
+					same(t, "content of g", e.onHopsFS("f"), "f on HopsFS")
+				}
+			})
+		})
+	}
+}
+
+// Another client saves over a file that a program reads, and the program asks for its size at each
+// read. The mount asks HopsFS once for as long as attributes live, and has the kernel forget the name once.
+func TestAHeldFileAsksHopsFSNoMoreThanAnother(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		var forgotten atomic.Int32
+		e.root.FileSystem.invalidateEntry = func(fs.Node, string) error { forgotten.Add(1); return nil }
+		e.put("f", strings.Repeat("o", size))
+		file := e.lookup("f")
+		h, err := e.open(file, fuse.OpenReadOnly)
+		require.NoError(t, err)
+		e.put("f", strings.Repeat("s", size+1))
+		file.InvalidateMetadataCache()
+		e.acc.stats.Store(0)
+		start := time.Now()
+		for i := 0; i < 100; i++ {
+			var a fuse.Attr
+			require.NoError(t, file.Attr(ctx, &a))
+			require.EqualValues(t, size, a.Size)
+		}
+		assert.LessOrEqual(t, e.acc.stats.Load(), 1+int32(time.Since(start)/CacheAttrsTimeDuration), "calls to HopsFS")
+		_, err = e.stat(file)
+		require.NoError(t, err)
+		time.Sleep(200 * time.Millisecond) // it runs outside the request
+		assert.EqualValues(t, 1, forgotten.Load(), "times that the kernel forgets the name")
+		e.close(h)
+	})
+}
+
+// The name of a file that a program reads goes away. The program goes on with its file.
+func TestAHeldFileOutlivesItsName(t *testing.T) {
+	for _, change := range []string{"saved over by another client and deleted here", "deleted by another client"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				old := strings.Repeat("o", size)
+				e.put("f", old)
+				file := e.lookup("f")
+				h, err := e.open(file, fuse.OpenReadOnly)
+				require.NoError(t, err)
+				if change == "deleted by another client" {
+					require.NoError(t, e.ext.Remove(path.Join(e.dir, "f")))
+				} else {
+					e.put("f", strings.Repeat("s", size+1))
+					_, err = e.stat(file)
+					require.NoError(t, err)
+					e.lookup("f")
+					require.NoError(t, e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+				}
+				held, err := e.stat(file)
+				assert.NoError(t, err, "fstat of the open file")
+				assert.EqualValues(t, size, held)
+				same(t, old, e.read(h, size+1), "the program reads")
+				assert.Error(t, e.write(h, "new"), "a write has no file to go to")
+				e.close(h)
+				_, err = e.root.Lookup(ctx, "f")
+				assert.Equal(t, syscall.ENOENT, err, "the name")
+				_, err = e.ext.Stat(path.Join(e.dir, "f"))
+				assert.ErrorIs(t, err, os.ErrNotExist, "f on HopsFS")
+			})
+		})
+	}
 }
 
 // A read that failed asks where the blocks are now, by the name the file has now.
