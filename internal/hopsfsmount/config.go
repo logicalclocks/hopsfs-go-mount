@@ -259,13 +259,6 @@ func GetMountOptions(ro bool) []fuse.MountOption {
 		mountOptions = append(mountOptions, fuse.DefaultPermissions())
 	}
 
-	if EnablePageCache {
-		// https://www.kernel.org/doc/Documentation/filesystems/fuse-io.txt
-		logger.Warn("Linux page caches is enabled. "+
-			"It may cause problems in reading a file updated by external clients", nil)
-		mountOptions = append(mountOptions, fuse.WritebackCache())
-	}
-
 	if AllowOther {
 		mountOptions = append(mountOptions, fuse.AllowOther())
 	}

@@ -22,6 +22,7 @@ type Attrs struct {
 	DFSGroupName string
 	Mtime        time.Time
 	Ctime        time.Time
+	FileID       uint64    // HopsFS' id of the file that Size and Mtime are of. Inode, which programs see, can be an older one
 	Expires      time.Time // indicates when cached attribute information expires
 }
 

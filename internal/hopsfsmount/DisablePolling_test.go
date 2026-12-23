@@ -23,7 +23,12 @@ import (
 // is where disablePolling creates its file, so the mount must allow a create
 // there; a mount where it fails is closed and the error returned.
 func mountForTest(t testing.TB, filesys fs.FS, pollDir string, options ...fuse.MountOption) (*fstestutil.Mount, error) {
-	mnt, err := fstestutil.MountedT(t, filesys, nil, options...)
+	mnt, err := fstestutil.MountedFuncT(t, func(mnt *fstestutil.Mount) fs.FS {
+		if f, ok := filesys.(*FileSystem); ok {
+			f.useServer(mnt.Server) // as Serve does it
+		}
+		return filesys
+	}, nil, options...)
 	if err != nil {
 		return nil, err
 	}
