@@ -68,6 +68,7 @@ type FileINode struct {
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
 	readAccessCheckedAt   time.Time // when it passed (protected by fileMutex)
+	writeAccess           passedCheck
 }
 
 // Verify that *File implements necesary FUSE interfaces
@@ -162,6 +163,11 @@ func (file *FileINode) Open(ctx context.Context, req *fuse.OpenRequest, resp *fu
 	defer file.unlockFile()
 
 	logger.Debug("Opening file", logger.Fields{Operation: Open, Path: file.AbsolutePath(), Flags: req.Flags, FileSize: file.attrs().Size})
+	if !req.Flags.IsReadOnly() {
+		if err := file.checkWriteAccess(); err != nil {
+			return nil, err
+		}
+	}
 	handle, err := file.NewFileHandle(true, req.Flags)
 	if file.unlinked.Load() && !file.heldBeside(handle) {
 		// Deleted between the kernel's lookup and this open: ESTALE has it look the name up again.
@@ -536,6 +542,14 @@ func (file *FileINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, re
 	}
 
 	if req.Valid.Size() {
+		if !req.Valid.Handle() { // truncate(2): no open has asked
+			file.lockFile()
+			err := file.checkWriteAccess()
+			file.unlockFile()
+			if err != nil {
+				return err
+			}
+		}
 		// Take a snapshot of handles and release lock before dispatching
 		// This avoids deadlock when handle methods call upgradeHandleForWriting()
 		file.lockFileHandles()
@@ -569,6 +583,10 @@ func (file *FileINode) setModeAndOwner(req *fuse.SetattrRequest, resp *fuse.Seta
 
 	path := file.AbsolutePath()
 
+	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
+		file.readAccessCheckedPath = ""
+		defer file.writeAccess.forget()
+	}
 	if req.Valid.Mode() {
 		if err := ChmodOp(&file.attrCache, file.FileSystem, path, req, resp); err != nil {
 			return err

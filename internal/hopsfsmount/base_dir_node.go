@@ -22,6 +22,7 @@ type baseDirNode struct {
 	negativeCache map[string]time.Time // Caches "not found" results: name -> expiry time
 	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache
 	dirMutex      sync.Mutex           // One read or write operation on a directory at a time
+	writeAccess   passedCheck
 	trackedNode
 }
 

@@ -154,7 +154,7 @@ func openAndRelease(t *testing.T, file *FileINode, flags fuse.OpenFlags) error {
 // A read open served from the staging cache asks the namenode whether the
 // connection user may read the file, at most once per attr TTL for a path, and
 // fails with the denial while the entry stays cached. A write-only open asks
-// nothing; the strict mock fails any CheckAccess it does not expect.
+// for write access only; the strict mock fails any CheckAccess it does not expect.
 func TestStagingCacheHitChecksReadAccessOncePerTTL(t *testing.T) {
 	connector, mockClock, _, file := newCachedFileTest(t)
 
@@ -163,6 +163,7 @@ func TestStagingCacheHitChecksReadAccessOncePerTTL(t *testing.T) {
 	assert.Nil(t, openAndRelease(t, file, fuse.OpenReadOnly))
 
 	mockClock.NotifyTimeElapsed(CacheAttrsTimeDuration + time.Second)
+	expectWriteAccess(connector, "/cached")
 	assert.Nil(t, openAndRelease(t, file, fuse.OpenWriteOnly))
 	connector.EXPECT().CheckAccess("/cached", os.FileMode(0o4)).Return(syscall.EPERM)
 	_, err := file.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenReadWrite}, &fuse.OpenResponse{})

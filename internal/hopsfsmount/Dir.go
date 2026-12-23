@@ -233,6 +233,9 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 			DFSUserName:  userName,
 			DFSGroupName: groupName,
 		})
+	if made, ok := newInode.(*DirINode); ok && req.Mode&0o300 == 0o300 {
+		made.writeAccess.pass(dir.FileSystem, targetPath) // this user owns it
+	}
 	return newInode, nil
 }
 
@@ -397,6 +400,9 @@ func (dir *DirINode) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp
 		return syscall.ENOTSUP
 	}
 
+	if req.Valid.Mode() || req.Valid.Uid() || req.Valid.Gid() {
+		defer dir.writeAccess.forget()
+	}
 	if req.Valid.Mode() {
 		if err := ChmodOp(&dir.attrCache, dir.FileSystem, path, req, resp); err != nil {
 			logger.Warn("Setattr (chmod) failed. ", logger.Fields{Operation: Chmod, Path: path, Mode: req.Mode})

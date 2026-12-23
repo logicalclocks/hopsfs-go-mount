@@ -5,6 +5,7 @@ package hopsfsmount
 
 import (
 	"os"
+	"path"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +35,12 @@ func newMockedFileSystem(t *testing.T) (*gomock.Controller, *MockHdfsAccessor, *
 	return mockCtrl, connector, root.(*DirINode)
 }
 
+// expectWriteAccess expects the questions of an open for writing: may the user change the folder, and the file.
+func expectWriteAccess(connector *MockHdfsAccessor, file string) {
+	connector.EXPECT().CheckAccess(path.Dir(file), os.FileMode(0o3)).Return(nil)
+	connector.EXPECT().CheckAccess(file, os.FileMode(0o2)).Return(nil)
+}
+
 // openForWrite opens the file at path write-only and writes to it, so that
 // the handle holds a staging copy with data a flush must upload.
 func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, path string) *FileHandle {
@@ -43,6 +50,7 @@ func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, pa
 		return &MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil
 	}).Times(2)
 	connector.EXPECT().Stat(path).Return(Attrs{Mode: 0644, Size: 5}, nil)
+	expectWriteAccess(connector, path)
 	h, err := file.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenWriteOnly}, &fuse.OpenResponse{})
 	require.NoError(t, err)
 	handle := h.(*FileHandle)
