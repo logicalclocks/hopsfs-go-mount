@@ -51,12 +51,12 @@ func TestStagingFileCachePutAndGet(t *testing.T) {
 	mtime := time.Now()
 
 	// Put the file in cache (takes ownership of handle)
-	cache.Put(hdfsPath, tmpFile, fileInfo.Size(), mtime)
+	cache.Put(hdfsPath, tmpFile, fileInfo.Size(), mtime, 1)
 	assert.Equal(t, 1, cache.Size())
 
 	// Get with matching metadata should succeed and return the handle
 	// Note: Get removes the entry from cache
-	file, ok := cache.Get(hdfsPath, fileInfo.Size(), mtime)
+	file, ok := cache.Get(hdfsPath, fileInfo.Size(), mtime, 1)
 	assert.True(t, ok)
 	assert.NotNil(t, file)
 	assert.Equal(t, 0, cache.Size(), "Get should remove entry from cache")
@@ -70,7 +70,7 @@ func TestStagingFileCachePutAndGet(t *testing.T) {
 	_ = file.Close()
 
 	// Get with non-existent path should fail
-	_, ok = cache.Get("/nonexistent/path", 100, mtime)
+	_, ok = cache.Get("/nonexistent/path", 100, mtime, 1)
 	assert.False(t, ok)
 }
 
@@ -90,11 +90,11 @@ func TestStagingFileCacheStaleEntry(t *testing.T) {
 	_, _ = tmpFile1.WriteString("original content")
 	os.Remove(tmpFile1.Name())
 
-	cache.Put(hdfsPath, tmpFile1, cachedSize, cachedMtime)
+	cache.Put(hdfsPath, tmpFile1, cachedSize, cachedMtime, 1)
 	assert.Equal(t, 1, cache.Size())
 
 	// Get with different size should fail (stale) and remove entry
-	_, ok := cache.Get(hdfsPath, cachedSize+100, cachedMtime)
+	_, ok := cache.Get(hdfsPath, cachedSize+100, cachedMtime, 1)
 	assert.False(t, ok)
 	assert.Equal(t, 0, cache.Size())
 
@@ -106,12 +106,12 @@ func TestStagingFileCacheStaleEntry(t *testing.T) {
 	os.Remove(tmpFile2.Name())
 	_, _ = tmpFile2.WriteString("original content")
 
-	cache.Put(hdfsPath, tmpFile2, cachedSize, cachedMtime)
+	cache.Put(hdfsPath, tmpFile2, cachedSize, cachedMtime, 1)
 	assert.Equal(t, 1, cache.Size())
 
 	// Get with different mtime should fail (stale) and remove entry
 	differentMtime := cachedMtime.Add(time.Hour)
-	_, ok = cache.Get(hdfsPath, cachedSize, differentMtime)
+	_, ok = cache.Get(hdfsPath, cachedSize, differentMtime, 1)
 	assert.False(t, ok)
 	assert.Equal(t, 0, cache.Size())
 }
@@ -132,7 +132,7 @@ func TestStagingFileCacheLRUEviction(t *testing.T) {
 		os.Remove(tmpFile.Name())
 		_, _ = tmpFile.WriteString(content)
 		fileInfo, _ := tmpFile.Stat()
-		cache.Put(hdfsPath, tmpFile, fileInfo.Size(), mtime)
+		cache.Put(hdfsPath, tmpFile, fileInfo.Size(), mtime, 1)
 	}
 
 	// Add entries up to capacity
@@ -147,11 +147,11 @@ func TestStagingFileCacheLRUEviction(t *testing.T) {
 	assert.Equal(t, maxEntries, cache.Size())
 
 	// file0 should be evicted (was the oldest)
-	_, ok := cache.Get("/test/file0.txt", int64(9), mtime)
+	_, ok := cache.Get("/test/file0.txt", int64(9), mtime, 1)
 	assert.False(t, ok)
 
 	// file1 should still be present (Get removes it from cache)
-	file, ok := cache.Get("/test/file1.txt", int64(9), mtime)
+	file, ok := cache.Get("/test/file1.txt", int64(9), mtime, 1)
 	assert.True(t, ok)
 	if file != nil {
 		_ = file.Close()
@@ -175,7 +175,7 @@ func TestStagingFileCacheRemove(t *testing.T) {
 	mtime := time.Now()
 
 	// Put takes ownership of the handle
-	cache.Put(hdfsPath, tmpFile, 12, mtime)
+	cache.Put(hdfsPath, tmpFile, 12, mtime, 1)
 	assert.Equal(t, 1, cache.Size())
 
 	// Remove the entry (closes handle and deletes file)
@@ -205,7 +205,7 @@ func TestStagingFileCacheRename(t *testing.T) {
 	newPath := "/test/new.txt"
 	mtime := time.Now()
 
-	cache.Put(oldPath, tmpFile, 11, mtime)
+	cache.Put(oldPath, tmpFile, 11, mtime, 1)
 	assert.Equal(t, 1, cache.Size())
 
 	// Rename the entry
@@ -213,13 +213,13 @@ func TestStagingFileCacheRename(t *testing.T) {
 	assert.Equal(t, 1, cache.Size())
 
 	// Old path should not exist in cache (but shouldn't remove the entry since it was renamed)
-	_, ok := cache.Get(oldPath, 11, mtime)
+	_, ok := cache.Get(oldPath, 11, mtime, 1)
 	assert.False(t, ok)
 	// Cache size should still be 1 (entry was renamed, not removed)
 	assert.Equal(t, 1, cache.Size())
 
 	// New path should work
-	file, ok := cache.Get(newPath, 11, mtime)
+	file, ok := cache.Get(newPath, 11, mtime, 1)
 	assert.True(t, ok)
 	if file != nil {
 		_ = file.Close()
@@ -250,8 +250,8 @@ func TestStagingFileCacheRenameWithExistingTarget(t *testing.T) {
 	mtime := time.Now()
 
 	// Add both entries (cache takes ownership of handles)
-	cache.Put(sourcePath, tmpFile1, 14, mtime)
-	cache.Put(targetPath, tmpFile2, 14, mtime)
+	cache.Put(sourcePath, tmpFile1, 14, mtime, 1)
+	cache.Put(targetPath, tmpFile2, 14, mtime, 1)
 	assert.Equal(t, 2, cache.Size())
 
 	// Rename source to target - should replace target (closes old target handle)
@@ -259,7 +259,7 @@ func TestStagingFileCacheRenameWithExistingTarget(t *testing.T) {
 	assert.Equal(t, 1, cache.Size())
 
 	// Target path should point to source's file
-	file, ok := cache.Get(targetPath, 14, mtime)
+	file, ok := cache.Get(targetPath, 14, mtime, 1)
 	assert.True(t, ok)
 	if file != nil {
 		_ = file.Close()
@@ -290,7 +290,7 @@ func TestStagingFileCacheClear(t *testing.T) {
 		tmpFilePaths[i] = tmpFile.Name()
 
 		hdfsPath := fmt.Sprintf("/test/file%d.txt", i)
-		cache.Put(hdfsPath, tmpFile, 9, time.Now())
+		cache.Put(hdfsPath, tmpFile, 9, time.Now(), 1)
 	}
 
 	assert.Equal(t, 5, cache.Size())
@@ -322,7 +322,7 @@ func TestStagingFileCacheUpdateExisting(t *testing.T) {
 	os.Remove(tmpFile1.Name())
 	_, _ = tmpFile1.WriteString("original")
 
-	cache.Put(hdfsPath, tmpFile1, 8, mtime1)
+	cache.Put(hdfsPath, tmpFile1, 8, mtime1, 1)
 	assert.Equal(t, 1, cache.Size())
 
 	// Create second file and update
@@ -333,11 +333,11 @@ func TestStagingFileCacheUpdateExisting(t *testing.T) {
 	os.Remove(tmpFile2.Name())
 	_, _ = tmpFile2.WriteString("updated")
 
-	cache.Put(hdfsPath, tmpFile2, 7, mtime2)
+	cache.Put(hdfsPath, tmpFile2, 7, mtime2, 1)
 	assert.Equal(t, 1, cache.Size()) // Size should still be 1
 
 	// Should retrieve the updated version
-	file, ok := cache.Get(hdfsPath, 7, mtime2)
+	file, ok := cache.Get(hdfsPath, 7, mtime2, 1)
 	assert.True(t, ok)
 	if file != nil {
 		content := make([]byte, 7)
@@ -347,7 +347,7 @@ func TestStagingFileCacheUpdateExisting(t *testing.T) {
 	}
 
 	// Old metadata should not match (and should remove the entry since it's stale)
-	_, ok = cache.Get(hdfsPath, 8, mtime1)
+	_, ok = cache.Get(hdfsPath, 8, mtime1, 1)
 	assert.False(t, ok)
 }
 
@@ -490,7 +490,9 @@ func TestStagingFileCacheMaxFileSizeLimit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to stat %s: %v", localPath, err)
 			}
-			cachedFile, cacheHit := StagingCache.Get(hdfsPath, info.Size(), info.ModTime())
+			upstream, err := hdfsAccessor.Stat(hdfsPath)
+			assert.NoError(t, err)
+			cachedFile, cacheHit := StagingCache.Get(hdfsPath, info.Size(), info.ModTime(), upstream.FileID)
 			if cachedFile != nil {
 				_ = cachedFile.Close()
 			}
@@ -524,7 +526,7 @@ func TestStagingFileCacheDiskUsageThreshold(t *testing.T) {
 	}
 	_, _ = tmpFile1.WriteString("one")
 	info1, _ := tmpFile1.Stat()
-	cache.Put("/disk/one.txt", tmpFile1, info1.Size(), time.Now())
+	cache.Put("/disk/one.txt", tmpFile1, info1.Size(), time.Now(), 1)
 	assert.Equal(t, 1, cache.Size())
 
 	StagingCacheMaxDiskUsage = 0.0
@@ -535,7 +537,7 @@ func TestStagingFileCacheDiskUsageThreshold(t *testing.T) {
 	}
 	_, _ = tmpFile2.WriteString("two")
 	info2, _ := tmpFile2.Stat()
-	cache.Put("/disk/two.txt", tmpFile2, info2.Size(), time.Now())
+	cache.Put("/disk/two.txt", tmpFile2, info2.Size(), time.Now(), 1)
 	assert.Equal(t, 0, cache.Size())
 
 	_, err = os.Stat(tmpFile1.Name())
@@ -551,7 +553,7 @@ func TestStagingFileCacheDiskUsageThreshold(t *testing.T) {
 	}
 	_, _ = tmpFile3.WriteString("three")
 	info3, _ := tmpFile3.Stat()
-	cache.Put("/disk/three.txt", tmpFile3, info3.Size(), time.Now())
+	cache.Put("/disk/three.txt", tmpFile3, info3.Size(), time.Now(), 1)
 	assert.Equal(t, 1, cache.Size())
 	cache.Clear()
 }

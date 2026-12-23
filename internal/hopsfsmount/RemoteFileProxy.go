@@ -3,8 +3,11 @@
 package hopsfsmount
 
 import (
+	"errors"
 	"io"
+	"os"
 	"syscall"
+	"time"
 
 	"hopsworks.ai/hopsfsmount/internal/hopsfsmount/logger"
 )
@@ -38,13 +41,19 @@ func (p *RemoteROFileProxy) ReadAt(b []byte, off int64) (int, error) {
 	}
 	maxBytesToRead := len(b)
 
+	// The datanodes drop a deleted file's blocks after a while. The client would then wait a minute
+	// for the object store to get them.
+	if r, ok := p.hdfsReader.(*HdfsReader); ok && p.file.unlinked.Load() {
+		r.SetDeadline(time.Now().Add(deletedReadWait))
+	}
+
 	if err := p.hdfsReader.Seek(off); err != nil {
 		return 0, err
 	}
 
 	var err error = nil
 	var n int = 0
-	for len(b) > 0 {
+	for start, relocated := time.Now(), false; len(b) > 0; {
 		m, e := p.hdfsReader.Read(b)
 
 		if m > 0 {
@@ -52,7 +61,14 @@ func (p *RemoteROFileProxy) ReadAt(b []byte, off int64) (int, error) {
 			b = b[m:]
 		}
 
+		if r, ok := p.hdfsReader.(*HdfsReader); ok && e == io.EOF && off+int64(n) < r.Size() {
+			e = syscall.EIO // a connection that ended, not the file
+		}
 		if e != nil {
+			if !relocated && time.Since(start) < relocateWithin && p.relocate(e) {
+				relocated = true
+				continue
+			}
 			err = e
 			break
 		}
@@ -67,6 +83,25 @@ func (p *RemoteROFileProxy) ReadAt(b []byte, off int64) (int, error) {
 	logger.Trace("RemoteFileProxy ReadAt", p.file.logInfo(logger.Fields{Operation: Read, MaxBytesToRead: maxBytesToRead,
 		BytesRead: n, Error: err, Offset: off}))
 	return n, err
+}
+
+// deletedReadWait bounds a read of a deleted file.
+const deletedReadWait = 10 * time.Second
+
+// relocateWithin bounds the first try of a read that is tried again: one that already spent the
+// client's wait for the object store, a minute, is not.
+const relocateWithin = 10 * time.Second
+
+// relocate prepares a second try of a read that failed: the blocks may have moved since the open.
+// The file is asked for by the name it has now. A deleted one has none.
+func (p *RemoteROFileProxy) relocate(failure error) bool {
+	r, ok := p.hdfsReader.(*HdfsReader)
+	if !ok || failure == io.EOF || errors.Is(failure, os.ErrPermission) || p.file.unlinked.Load() {
+		return false
+	}
+	err := r.Relocate(p.file.AbsolutePath())
+	logger.Warn("A read failed, so the file's blocks were located again", p.file.logInfo(logger.Fields{Operation: Read, Error: failure, "relocate": err}))
+	return err == nil
 }
 
 func (p *RemoteROFileProxy) SeekToStart() (err error) {

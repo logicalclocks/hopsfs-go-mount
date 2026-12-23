@@ -126,7 +126,10 @@ func UpdateTS(cache *attrCache, fileSystem *FileSystem, path string, req *fuse.S
 	}
 
 	if req.Valid.Mtime() {
-		mtime := time.Unix(int64(req.Mtime.Second()), 0)
+		mtime := req.Mtime.Truncate(time.Second)
+		if err := fileSystem.getDFSConnector().Chtimes(path, mtime); err != nil {
+			return err
+		}
 		cache.updateAttrs(func(attrs *Attrs) { attrs.Mtime = mtime })
 	}
 

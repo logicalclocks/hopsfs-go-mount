@@ -146,6 +146,7 @@ func openExistingFileReadOnly(t *testing.T, name string) (*FileHandle, *MockHdfs
 	file := root.(*DirINode).addOrUpdateChildInodeAttrs("unit_test", name, Attrs{Name: name, Mode: os.FileMode(0644)}).(*FileINode)
 
 	reader := &MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}
+	expectWriteAccess(hdfsAccessor, "/"+name)
 	hdfsAccessor.EXPECT().OpenRead("/"+name).Return(reader, nil)
 	h, err := file.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenReadWrite}, &fuse.OpenResponse{})
 	assert.Nil(t, err)
