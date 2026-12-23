@@ -368,6 +368,11 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 		logger.Info("Removed path", logger.Fields{Operation: Remove, Path: targetPath})
 	} else {
 		logger.Warn("Failed to remove path", logger.Fields{Operation: Remove, Path: targetPath, Error: err})
+		if file != nil && dir.isGone(targetPath, err) {
+			// The error stands: when another client was first, only that one has deleted the file.
+			file.unlink(locked)
+			dir.removeAndRetire(req.Name, file)
+		}
 	}
 	return err
 }
@@ -512,7 +517,7 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	if replacedLocked {
 		defer replaced.unlockData()
 	}
-	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
+	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil && !srcParent.hasMoved(srcInode, oldPath, newPath) {
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err
 	}
@@ -563,6 +568,26 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 
 	logger.Info("Renamed", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
 	return nil
+}
+
+// hasMoved reports whether HopsFS has node at newPath, after a rename that failed: HopsFS can have made
+// the change, and its answer was lost.
+func (dir *DirINode) hasMoved(node fs.Node, oldPath, newPath string) bool {
+	attrs, ok := nodeAttrs(node)
+	if !ok || attrs.FileID == 0 || oldPath == newPath {
+		return false
+	}
+	now, err := dir.FileSystem.getDFSConnector().Stat(newPath)
+	return err == nil && now.FileID == attrs.FileID
+}
+
+// isGone reports whether HopsFS has nothing at absPath, after a delete that failed with failure. Another
+// file there tells nothing: HopsFS can have refused the delete, and the open file's close still lands.
+func (dir *DirINode) isGone(absPath string, failure error) bool {
+	if failure != syscall.ENOENT {
+		_, failure = dir.FileSystem.getDFSConnector().Stat(absPath)
+	}
+	return failure == syscall.ENOENT
 }
 
 // refreshRootAttrs gives the mount root the owner, group, mode and times of SrcDir,

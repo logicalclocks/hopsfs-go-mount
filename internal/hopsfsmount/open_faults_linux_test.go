@@ -3,15 +3,18 @@
 
 package hopsfsmount
 
-// A file's name goes to another file before its close, against a real HopsFS (NAMENODE_ADDRESS,
-// HOPSFS_TEST_DIR).
+// A file is renamed, deleted or saved again at one point inside a close, an open or a rename of it,
+// against a real HopsFS (NAMENODE_ADDRESS, HOPSFS_TEST_DIR).
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,7 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// uploadHooks runs its hook once, right before the last call of the mount's next upload reaches HopsFS.
+// uploadHooks runs each hook once, right before the mount's next call of that kind reaches HopsFS.
 type uploadHooks struct {
 	HdfsAccessor
 	beforeComplete atomic.Pointer[func()]
@@ -60,6 +63,16 @@ func (e *nodeEnv) create(name string) *FileHandle {
 	_, h, err := e.root.Create(ctx, &fuse.CreateRequest{Name: name, Flags: fuse.OpenReadWrite | fuse.OpenCreate, Mode: 0644}, &fuse.CreateResponse{})
 	require.NoError(e.t, err)
 	return h.(*FileHandle)
+}
+
+func (e *nodeEnv) names() []string {
+	infos, err := e.ext.ReadDir(e.dir)
+	require.NoError(e.t, err)
+	out := []string{}
+	for _, fi := range infos {
+		out = append(out, fi.Name())
+	}
+	return out
 }
 
 // A program makes a log and keeps it open. The log is rotated, and the next one is made and kept open
@@ -143,4 +156,141 @@ func TestAnUploadIsNotTakenForAnotherClientsFile(t *testing.T) {
 			})
 		})
 	}
+}
+
+// answerCutter passes a client's connection on to the namenode. Set to n, it cuts the connection when
+// the nth answer from then on comes: the namenode has run the call, and the client never hears of it.
+type answerCutter struct {
+	net.Listener
+	answers atomic.Int32
+	cuts    atomic.Int32
+}
+
+func newAnswerCutter(t *testing.T) *answerCutter {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	c := &answerCutter{Listener: l}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go c.serve(client)
+		}
+	}()
+	return c
+}
+
+func (c *answerCutter) serve(client net.Conn) {
+	defer client.Close()
+	namenode, err := net.Dial("tcp", testNameNodeAddress())
+	if err != nil {
+		return
+	}
+	defer namenode.Close()
+	go func() {
+		io.Copy(namenode, client)
+		namenode.Close()
+	}()
+	b := make([]byte, 1<<16)
+	for {
+		n, err := namenode.Read(b)
+		if n > 0 && c.answers.Load() > 0 && c.answers.Add(-1) == 0 {
+			c.cuts.Add(1)
+			return
+		}
+		if _, werr := client.Write(b[:n]); err != nil || werr != nil {
+			return
+		}
+	}
+}
+
+// throughCutter has the mount reach the namenode as in a pod, with its retries, through the cutter.
+func (e *nodeEnv) throughCutter() *answerCutter {
+	c := newAnswerCutter(e.t)
+	tls, err := testTLSEnabled()
+	require.NoError(e.t, err)
+	acc, err := NewHdfsAccessor(c.Addr().String(), WallClock{}, TLSConfig{TLS: tls, RootCABundle: RootCABundle, ClientCertificate: ClientCertificate, ClientKey: ClientKey})
+	require.NoError(e.t, err)
+	require.NoError(e.t, acc.EnsureConnected())
+	e.t.Cleanup(func() { acc.Close() })
+	e.acc.HdfsAccessor = NewFaultTolerantHdfsAccessor(acc, NewDefaultRetryPolicy(WallClock{}))
+	return c
+}
+
+// A program holds a changed file open, and another one saves over it or deletes it. HopsFS makes the
+// change and the connection breaks before its answer. The first program's close brings nothing back.
+func TestAChangeWhoseAnswerIsLostStays(t *testing.T) {
+	for _, change := range []string{"rename", "delete"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, true, func(e *nodeEnv, size int) {
+				saved := strings.Repeat("s", size)
+				cutter := e.throughCutter()
+				e.put("f", strings.Repeat("o", size))
+				e.put("f.tmp", saved)
+				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+				require.NoError(t, err)
+				require.NoError(t, e.write(h, "OLD"))
+				e.lookup("f.tmp")
+
+				if change == "rename" {
+					cutter.answers.Store(1)
+					err = e.root.Rename(ctx, &fuse.RenameRequest{OldName: "f.tmp", NewName: "f"}, e.root)
+					assert.NoError(t, err)
+					require.Equal(t, []string{"f"}, e.names(), "HopsFS has renamed the file")
+				} else {
+					cutter.answers.Store(2) // the client asks for the file first
+					e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
+					require.Equal(t, []string{"f.tmp"}, e.names(), "HopsFS has deleted the file")
+				}
+				require.EqualValues(t, 1, cutter.cuts.Load(), "answers lost")
+
+				e.close(h)
+				if change == "rename" {
+					assert.Equal(t, []string{"f"}, e.names())
+					same(t, saved, e.onHopsFS("f"), "f on HopsFS")
+				} else {
+					assert.Equal(t, []string{"f.tmp"}, e.names())
+				}
+			})
+		})
+	}
+}
+
+// HopsFS refuses a rename because its source is gone. The open file under the target name is still
+// that file, and the program's change to it lands.
+func TestARefusedRenameLeavesTheOpenTarget(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		e.put("f.tmp", "never saved")
+		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+		require.NoError(t, err)
+		require.NoError(t, e.write(h, "NEW"))
+		e.lookup("f.tmp")
+		require.NoError(t, e.ext.Remove(path.Join(e.dir, "f.tmp")))
+		err = e.root.Rename(ctx, &fuse.RenameRequest{OldName: "f.tmp", NewName: "f"}, e.root)
+		assert.Equal(t, syscall.ENOENT, err)
+		e.close(h)
+		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+	})
+}
+
+// HopsFS refuses a delete plainly, and another client has saved the file before. The program that holds
+// the file open closes it, and its save lands: only a delete that HopsFS made may drop it.
+func TestARefusedDeleteKeepsTheProgramsSave(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		e.put("f", strings.Repeat("o", size))
+		h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+		require.NoError(t, err)
+		require.NoError(t, e.write(h, "NEW"))
+		e.put("f", strings.Repeat("s", size))
+		require.NoError(t, e.ext.Chmod(e.dir, 0555))
+		err = e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
+		require.NoError(t, e.ext.Chmod(e.dir, 0755))
+		assert.Equal(t, syscall.EPERM, err)
+		e.close(h)
+		same(t, "NEW"+strings.Repeat("o", size-3), e.onHopsFS("f"), "f on HopsFS")
+	})
 }
