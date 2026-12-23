@@ -3,6 +3,8 @@
 package hopsfsmount
 
 import (
+	"errors"
+	"os"
 	"syscall"
 
 	"github.com/colinmarc/hdfs/v2"
@@ -42,7 +44,7 @@ func (w *hdfsWriterImpl) Seek(pos int64) error {
 // Writes chunk of data
 func (w *hdfsWriterImpl) Write(buffer []byte) (int, error) {
 	written, err := w.BackendWriter.Write(buffer)
-	return written, unwrapAndTranslateError(err)
+	return written, uploadError(err)
 }
 
 // Flushes all the data
@@ -59,5 +61,25 @@ func (w *hdfsWriterImpl) Truncate() error {
 
 // Truncate the HDFS file at a given position
 func (w *hdfsWriterImpl) Close() error {
-	return unwrapAndTranslateError(w.BackendWriter.Close())
+	return uploadError(w.BackendWriter.Close())
+}
+
+// refusedError is the EIO of an upload that the namenode refused: the connection to it works.
+type refusedError struct{ syscall.Errno }
+
+// uploadError translates an error of an upload. The client gives an error that the namenode answered as
+// a bare EIO or as an hdfs.Error, and that of a connection as it came.
+func uploadError(err error) error {
+	translated := unwrapAndTranslateError(err)
+	if translated != syscall.EIO {
+		return translated
+	}
+	if p, ok := err.(*os.PathError); ok {
+		err = p.Err
+	}
+	var answer hdfs.Error
+	if err == syscall.EIO || errors.As(err, &answer) {
+		return refusedError{syscall.EIO}
+	}
+	return translated
 }

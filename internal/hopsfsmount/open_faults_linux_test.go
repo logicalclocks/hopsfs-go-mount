@@ -646,3 +646,20 @@ func TestAnUploadThatOutlastsAChangeOfItsName(t *testing.T) {
 		})
 	}
 }
+
+// Another client deletes a file that a program here writes, so HopsFS refuses its close. The close makes
+// the file again, over the same connection: that of a new, still empty file goes through too.
+func TestARefusedCloseLeavesTheOtherOpenFiles(t *testing.T) {
+	withNodes(t, true, func(e *nodeEnv, size int) {
+		content := strings.Repeat("n", size)
+		a, b := e.create("a"), e.create("b")
+		require.NoError(t, e.write(a, content))
+		require.NoError(t, e.ext.Remove(path.Join(e.dir, "a")))
+		assert.NoError(t, a.Flush(ctx, &fuse.FlushRequest{}), "the close of a")
+		assert.NoError(t, b.Flush(ctx, &fuse.FlushRequest{}), "the close of b")
+		require.NoError(t, a.Release(ctx, &fuse.ReleaseRequest{}))
+		require.NoError(t, b.Release(ctx, &fuse.ReleaseRequest{}))
+		same(t, content, e.onHopsFS("a"), "a on HopsFS")
+		assert.Empty(t, e.onHopsFS("b"))
+	})
+}
