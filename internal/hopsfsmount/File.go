@@ -36,6 +36,7 @@ import (
 //   - dataMutex (3) → fileHandleMutex (1)
 //   - fileMutex (2) → fileHandleMutex (1)
 //   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder, keepName)
+//   - dataMutex (3), or a directory's dirMutex → nameMutex → a directory's childrenMutex
 //   - any lock, a directory's included → attrMu (0)
 //   - Any lock alone
 //
@@ -54,6 +55,7 @@ type FileINode struct {
 	fileHandleMutex  sync.Mutex    // mutex for activeHandles slice and fileProxy lifecycle
 	newToKernel      atomic.Bool   // an open took another client's file, and the kernel has not asked for its size since
 	dataMutex        sync.Mutex    // mutex for all I/O operations (read/write/truncate/flush) and isDirty flag
+	nameMutex        sync.Mutex    // held while this mount deletes the file, renames it or renames another one over it, and while an upload makes the file by its name
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	changedHere      atomic.Bool   // the staging copy has had writes of this mount
 	sharedUntil      time.Time     // until then an open beside another one shares its copy unasked (protected by fileHandleMutex)
@@ -271,8 +273,8 @@ func (file *FileINode) closeStaging() {
 }
 
 // unlinkWait bounds how long a delete of a file, or a rename of it or over it, waits for a close of it
-// that is uploading: the folder's lookups wait too. Past it the change goes on, and that close finds the
-// mark before its next attempt. The attempt already running can still bring the file back.
+// that is uploading: the folder's lookups wait too. Past it the change goes on, and HopsFS refuses the
+// end of an upload to a file that is gone. That close waits for the change before its next attempt.
 const unlinkWait = 5 * time.Second
 
 // lockForUnlink takes dataMutex for a delete of the file, or a rename of it or over it: held until the
@@ -303,6 +305,14 @@ func (file *FileINode) closePendingWriter() {
 			logger.Warn("Closed the DFS writer of a deleted file", file.logInfo(logger.Fields{Operation: Close, Error: err}))
 		}
 	}
+}
+
+// unlinkedByNow reports whether the file has lost its name, once a delete or a rename that is on its
+// way to HopsFS has ended: HopsFS makes the change before this mount can mark the file.
+func (file *FileINode) unlinkedByNow() bool {
+	file.nameMutex.Lock()
+	defer file.nameMutex.Unlock()
+	return file.unlinked.Load()
 }
 
 // Marks file as dirty (has unflushed writes)
@@ -356,7 +366,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 		logger.Debug("Flush Attempt", file.logInfo(logger.Fields{Operation: operation}))
 		err := file.flushAttempt(operation)
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
-		if err != nil && file.unlinked.Load() {
+		if err != nil && file.unlinkedByNow() {
 			continue // refused as the file is gone: a reconnect would only cut the writers of other files
 		}
 		if err == io.EOF || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Flush() %s", err) {
@@ -406,6 +416,27 @@ func (file *FileINode) statusAfterUpload(operation string, w HdfsWriter) *Attrs 
 	return &landed
 }
 
+// createForUpload makes the file over the old one, in one call, so that no other client finds the name
+// missing. No delete or rename here runs in between: the name would be another file's.
+func (file *FileINode) createForUpload(operation string) (HdfsWriter, error) {
+	file.nameMutex.Lock()
+	defer file.nameMutex.Unlock()
+	if file.unlinked.Load() {
+		return nil, syscall.ENOENT
+	}
+	absPath, cached := file.AbsolutePath(), file.attrs()
+	w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, cached.Mode, true, cached.DFSGroupName)
+	if err != syscall.EPERM {
+		return w, err
+	}
+	// HopsFS asks for write access to a file that it overwrites, which mode 444 does not give, and for
+	// a delete only to the folder.
+	if err := file.FileSystem.getDFSConnector().Remove(absPath); err != nil {
+		logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+	}
+	return file.FileSystem.getDFSConnector().CreateFileWithGroup(absPath, cached.Mode, true, cached.DFSGroupName)
+}
+
 // Single flush attempt to DFS
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1)
 func (file *FileINode) flushAttempt(operation string) error {
@@ -426,23 +457,8 @@ func (file *FileINode) flushAttempt(operation string) error {
 		file.pendingDFSWriter = nil
 		logger.Info("Reusing pending DFS writer from file creation", file.logInfo(logger.Fields{Operation: operation}))
 	} else {
-		// Retry path or subsequent flush: make the file over the old one, in one call, so that no
-		// other client finds the name missing.
 		var createErr error
-		cached := file.attrs()
-		create := func() {
-			w, createErr = file.FileSystem.getDFSConnector().CreateFileWithGroup(file.AbsolutePath(), cached.Mode, true, cached.DFSGroupName)
-		}
-		create()
-		if createErr == syscall.EPERM {
-			// HopsFS asks for write access to a file that it overwrites, which mode 444 does not give,
-			// and for a delete only to the folder.
-			if err := file.FileSystem.getDFSConnector().Remove(file.AbsolutePath()); err != nil {
-				logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-			}
-			create()
-		}
-		if createErr != nil {
+		if w, createErr = file.createForUpload(operation); createErr != nil {
 			logger.Error("Error creating file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: createErr}))
 			return createErr
 		}

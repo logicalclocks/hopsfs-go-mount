@@ -27,6 +27,7 @@ import (
 type uploadHooks struct {
 	HdfsAccessor
 	beforeRemove, beforeCreate, beforeComplete atomic.Pointer[func()]
+	afterRemove                                atomic.Pointer[func()] // HopsFS has deleted the file, and the mount does not know it yet
 	creates                                    atomic.Int32
 }
 
@@ -38,7 +39,11 @@ func runOnce(hook *atomic.Pointer[func()]) {
 
 func (u *uploadHooks) Remove(p string) error {
 	runOnce(&u.beforeRemove)
-	return u.HdfsAccessor.Remove(p)
+	err := u.HdfsAccessor.Remove(p)
+	if err == nil {
+		runOnce(&u.afterRemove)
+	}
+	return err
 }
 
 func (u *uploadHooks) CreateFileWithGroup(p string, mode os.FileMode, overwrite bool, group string) (HdfsWriter, error) {
@@ -594,4 +599,50 @@ func TestARefusedCloseIsNotTriedAgainAtTheRelease(t *testing.T) {
 		assert.Equal(t, tried, hooks.creates.Load(), "uploads")
 		same(t, old, e.onHopsFS("f"), "f on HopsFS")
 	})
+}
+
+// The file is deleted, or another one is renamed over it, while its close uploads for longer than the 5 s
+// that the change waits. HopsFS refuses the end of the upload before the mount has marked the file. The
+// close does not make the file again.
+func TestAnUploadThatOutlastsAChangeOfItsName(t *testing.T) {
+	for _, change := range []string{"deleted", "replaced"} {
+		t.Run(change, func(t *testing.T) {
+			withNodes(t, true, func(e *nodeEnv, size int) {
+				hooks := e.uploadHooks()
+				next := strings.Repeat("s", size)
+				e.put("f", strings.Repeat("o", size))
+				h, err := e.open(e.lookup("f"), fuse.OpenReadWrite)
+				require.NoError(t, err)
+				require.NoError(t, e.write(h, strings.Repeat("n", size)))
+				onHopsFS, changed := make(chan bool), make(chan error, 1)
+				after := func() {
+					close(onHopsFS)
+					time.Sleep(2 * time.Second) // the first new try of an upload comes at once
+				}
+				hook := func() {
+					if change == "deleted" {
+						hooks.afterRemove.Store(&after)
+						go func() { changed <- e.root.Remove(ctx, &fuse.RemoveRequest{Name: "f"}) }()
+					} else {
+						e.put("g", next)
+						e.acc.afterRename.Store(&after)
+						go func() {
+							changed <- e.root.Rename(ctx, &fuse.RenameRequest{OldName: "g", NewName: "f"}, e.root)
+						}()
+					}
+					<-onHopsFS
+				}
+				hooks.beforeComplete.Store(&hook)
+				assert.NoError(t, h.Flush(ctx, &fuse.FlushRequest{}))
+				require.NoError(t, <-changed)
+				require.NoError(t, h.Release(ctx, &fuse.ReleaseRequest{}))
+				if change == "deleted" {
+					assert.Empty(t, e.names())
+				} else {
+					assert.Equal(t, []string{"f"}, e.names())
+					same(t, next, e.onHopsFS("f"), "f on HopsFS")
+				}
+			})
+		})
+	}
 }

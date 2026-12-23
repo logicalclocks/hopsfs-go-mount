@@ -354,6 +354,10 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 	if locked {
 		defer file.unlockData()
 	}
+	if file != nil {
+		file.nameMutex.Lock()
+		defer file.nameMutex.Unlock()
+	}
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == nil {
 		dir.entriesChanged.Store(true)
@@ -509,7 +513,8 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	srcInode := srcParent.getChildInode(operationName, oldName)
 	dstInode := dstDir.getChildInode(operationName, newName)
 
-	if moved, ok := srcInode.(*FileINode); ok && moved.lockForUnlink() {
+	moved, _ := srcInode.(*FileINode)
+	if moved != nil && moved.lockForUnlink() {
 		defer moved.unlockData() // a close of it ends before the rename, or starts under the new name
 	}
 	replaced, _ := dstInode.(*FileINode)
@@ -519,6 +524,12 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	replacedLocked := replaced != nil && replaced.lockForUnlink()
 	if replacedLocked {
 		defer replaced.unlockData()
+	}
+	for _, file := range []*FileINode{moved, replaced} {
+		if file != nil {
+			file.nameMutex.Lock()
+			defer file.nameMutex.Unlock()
+		}
 	}
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil && !srcParent.hasMoved(srcInode, oldPath, newPath) {
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
