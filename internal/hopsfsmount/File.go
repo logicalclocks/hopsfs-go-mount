@@ -35,7 +35,7 @@ import (
 // Valid lock acquisitions:
 //   - dataMutex (3) → fileHandleMutex (1)
 //   - fileMutex (2) → fileHandleMutex (1)
-//   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder)
+//   - fileHandleMutex (1) → a directory's childrenMutex (leaveFolder, keepName)
 //   - any lock, a directory's included → attrMu (0)
 //   - Any lock alone
 //
@@ -770,19 +770,35 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string,
 // When this mount renamed or deleted the file during the copy, it starts again: under the file's
 // new name, or from the reader. When another client gave the name to another file, it is ESTALE:
 // the change has no file on HopsFS that it could go to.
+//
+// A file that left its folder is back in it before HopsFS is asked for the name, and through the copy:
+// a delete or a rename here in that time finds the file and marks it. Without a copy it leaves again.
+// No stat takes it out meanwhile, as that needs fileHandleMutex, which the caller holds.
 func (file *FileINode) stagingForWrite(reader ReadSeekCloser) (*os.File, error) {
+	left := file.hasLeft()
 	for {
 		if file.unlinked.Load() {
 			return file.stagingFromReader(reader, Open)
 		}
 		absPath := file.AbsolutePath()
-		stagingFile, err := file.createStagingFile(Open, true, statusOf(reader).FileID)
-		if err == nil && !file.unlinked.Load() && !file.keepName() {
-			stagingFile.Close()
+		if !file.keepName() {
+			if file.unlinked.Load() {
+				continue
+			}
 			return nil, syscall.ESTALE
 		}
-		if err == nil || !file.unlinked.Load() && file.AbsolutePath() == absPath {
-			return stagingFile, err
+		stagingFile, err := file.createStagingFile(Open, true, statusOf(reader).FileID)
+		if err == nil {
+			return stagingFile, nil
+		}
+		if !file.unlinked.Load() && file.AbsolutePath() == absPath {
+			if left {
+				name, parent := file.nameAndParent()
+				if dir := baseOf(parent); dir != nil && dir.removeAndRetire(name, file) {
+					dir.lookUpAgain(parent, name)
+				}
+			}
+			return nil, err
 		}
 	}
 }
@@ -938,8 +954,8 @@ func (file *FileINode) takeOpened(flags fuse.OpenFlags, known uint64, opened *At
 }
 
 // keepName reports whether the file has its name in its folder. A delete or a rename here finds the
-// file by that name, to keep its close from writing there. So a file that left its folder, and is on
-// HopsFS under its name after all, gets the name back, or takes no write when another node has it.
+// file by that name, to keep its close from writing there. So a file that left its folder gets its
+// name back for a write, which then asks HopsFS for it, or takes no write when another node has it.
 func (file *FileINode) keepName() bool {
 	if !file.hasLeft() {
 		return true

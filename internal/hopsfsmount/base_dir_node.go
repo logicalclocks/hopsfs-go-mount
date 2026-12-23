@@ -116,12 +116,12 @@ func (dir *baseDirNode) removeAndRetire(name string, node fs.Node) bool {
 	return true
 }
 
-// putBack files node under name again, unless another node has the name.
+// putBack files node under name again, unless another node has the name or a delete here took it.
 func (dir *baseDirNode) putBack(name string, node *FileINode) bool {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
 
-	if other, ok := dir.children[name]; ok && other != fs.Node(node) {
+	if other, ok := dir.children[name]; ok && other != fs.Node(node) || node.unlinked.Load() {
 		return false
 	}
 	if dir.children == nil {

@@ -467,33 +467,127 @@ func TestAnOpenOfANodeThatLeftItsFolder(t *testing.T) {
 	})
 }
 
+// openInMovedFolder has a program open d/f, and moves d to away here while a stat of the file is on its
+// way to HopsFS: the file leaves its folder.
+func (e *nodeEnv) openInMovedFolder(size int) (*DirINode, *FileINode, *FileHandle) {
+	require.NoError(e.t, e.ext.Mkdir(path.Join(e.dir, "d"), 0755))
+	e.put("d/f", strings.Repeat("o", size))
+	node, err := e.root.Lookup(ctx, "d")
+	require.NoError(e.t, err)
+	dir := node.(*DirINode)
+	node, err = dir.Lookup(ctx, "f")
+	require.NoError(e.t, err)
+	file := node.(*FileINode)
+	require.True(e.t, file.Register()) // as the kernel does: a node that it does not hold is dropped
+	h, err := e.open(file, fuse.OpenReadWrite)
+	require.NoError(e.t, err)
+	move := func() error {
+		return e.root.Rename(ctx, &fuse.RenameRequest{OldName: "d", NewName: "away"}, e.root)
+	}
+	e.acc.beforeStat.Store(&move)
+	held, err := e.stat(file)
+	require.NoError(e.t, err)
+	assert.EqualValues(e.t, size, held)
+	return dir, file, h
+}
+
 // The folder of an open file gets another name here while a status of the file is on its way, so HopsFS
 // finds nothing under the old path. The program's file is there all the same, and takes its write.
 func TestAStatDuringARenameOfTheFolder(t *testing.T) {
 	withNodes(t, false, func(e *nodeEnv, size int) {
-		require.NoError(t, e.ext.Mkdir(path.Join(e.dir, "d"), 0755))
-		e.put("d/f", strings.Repeat("o", size))
-		node, err := e.root.Lookup(ctx, "d")
-		require.NoError(t, err)
-		dir := node.(*DirINode)
-		node, err = dir.Lookup(ctx, "f")
-		require.NoError(t, err)
-		file := node.(*FileINode)
-		require.True(t, file.Register()) // as the kernel does: a node that it does not hold is dropped
-		h, err := e.open(file, fuse.OpenReadWrite)
-		require.NoError(t, err)
-		move := func() error {
-			return e.root.Rename(ctx, &fuse.RenameRequest{OldName: "d", NewName: "away"}, e.root)
-		}
-		e.acc.beforeStat.Store(&move)
-		held, err := e.stat(file)
-		require.NoError(t, err)
-		assert.EqualValues(t, size, held)
+		dir, _, h := e.openInMovedFolder(size)
 		require.NoError(t, e.write(h, "new"))
 		require.NoError(t, dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
 		e.close(h)
-		_, err = e.ext.Stat(path.Join(e.dir, "away/f"))
+		_, err := e.ext.Stat(path.Join(e.dir, "away/f"))
 		assert.ErrorIs(t, err, os.ErrNotExist, "f on HopsFS")
+	})
+}
+
+// The same file is deleted, renamed or saved over here while its first write asks HopsFS for it or
+// copies it. The close brings no deleted file back, and writes over no other one.
+func TestAChangeDuringTheFirstWriteInAMovedFolder(t *testing.T) {
+	for _, c := range []struct{ change, at string }{
+		{"deleted", "status"}, {"deleted", "open"}, {"deleted", "copy"}, {"renamed", "copy"}, {"replaced", "copy"},
+	} {
+		t.Run(c.change+" at the "+c.at, func(t *testing.T) {
+			withNodes(t, false, func(e *nodeEnv, size int) {
+				if size > 4096 && c.change != "renamed" {
+					e.t.Skip("the datanodes may drop the deleted blocks before the copy has read them")
+				}
+				dir, _, h := e.openInMovedFolder(size)
+				change := func() {
+					_, err := dir.Lookup(ctx, "f")
+					require.NoError(e.t, err)
+					switch c.change {
+					case "deleted":
+						err = dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"})
+					case "renamed":
+						err = dir.Rename(ctx, &fuse.RenameRequest{OldName: "f", NewName: "h"}, dir)
+					case "replaced":
+						e.put("away/g", "content of g")
+						_, err = dir.Lookup(ctx, "g")
+						require.NoError(e.t, err)
+						err = dir.Rename(ctx, &fuse.RenameRequest{OldName: "g", NewName: "f"}, dir)
+					}
+					require.NoError(e.t, err)
+				}
+				atStatus := func() error { change(); return nil }
+				switch c.at {
+				case "status":
+					e.acc.beforeStat.Store(&atStatus)
+				case "open":
+					e.beforeNextOpen(change)
+				case "copy":
+					e.acc.afterOpen.Store(&change)
+				}
+				require.NoError(e.t, e.write(h, "new"))
+				e.close(h)
+				if c.change == "replaced" {
+					same(e.t, "content of g", e.onHopsFS("away/f"), "f on HopsFS")
+					return
+				}
+				_, err := e.ext.Stat(path.Join(e.dir, "away/f"))
+				assert.ErrorIs(e.t, err, os.ErrNotExist, "f on HopsFS")
+				if c.change == "renamed" {
+					same(e.t, "new"+strings.Repeat("o", size-3), e.onHopsFS("away/h"), "h on HopsFS")
+				}
+			})
+		})
+	}
+}
+
+// A lookup of the same file's name is on its way when the first write starts, and fails after it. The
+// file keeps its name, so its delete is final.
+func TestALookupThatFailsDuringTheFirstWrite(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		dir, _, h := e.openInMovedFolder(size)
+		late := func() error {
+			require.NoError(e.t, e.write(h, "new"))
+			return syscall.ENOENT
+		}
+		e.acc.beforeStat.Store(&late)
+		_, err := dir.Lookup(ctx, "f")
+		require.Equal(e.t, syscall.ENOENT, err)
+		require.NoError(e.t, dir.Remove(ctx, &fuse.RemoveRequest{Name: "f"}))
+		e.close(h)
+		_, err = e.ext.Stat(path.Join(e.dir, "away/f"))
+		assert.ErrorIs(e.t, err, os.ErrNotExist, "f on HopsFS")
+	})
+}
+
+// Another client saves over the same file before its first write. The write is refused, and the name
+// is the new file's.
+func TestARefusedFirstWriteLeavesTheNameToTheNewFile(t *testing.T) {
+	withNodes(t, false, func(e *nodeEnv, size int) {
+		dir, file, h := e.openInMovedFolder(size)
+		e.put("away/f", "content of the other client")
+		require.Equal(e.t, syscall.ESTALE, e.write(h, "new"))
+		again, err := dir.Lookup(ctx, "f")
+		require.NoError(e.t, err)
+		assert.False(e.t, again == fs.Node(file), "the lookup gives the old file")
+		e.close(h)
+		same(e.t, "content of the other client", e.onHopsFS("away/f"), "f on HopsFS")
 	})
 }
 

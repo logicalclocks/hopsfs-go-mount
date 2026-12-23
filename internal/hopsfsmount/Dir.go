@@ -578,10 +578,13 @@ func (dir *DirINode) refreshRootAttrs() error {
 
 // statInodeInHopsFS performs a backend Stat for a named child and caches the result.
 func (dir *DirINode) statInodeInHopsFS(operation, name string, attrs *Attrs) (fs.Node, error) {
+	before := dir.getChildInode(operation, name)
 	a, err := dir.FileSystem.getDFSConnector().Stat(path.Join(dir.AbsolutePath(), name))
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: path.Join(dir.AbsolutePath(), name), Error: err})
-		dir.removeChildInode(operation, name)
+		if before != nil { // a file that got its name back since stays: see stagingForWrite
+			dir.removeAndRetire(name, before)
+		}
 		if err == syscall.ENOENT {
 			dir.addNegativeCacheEntry(name)
 		}
