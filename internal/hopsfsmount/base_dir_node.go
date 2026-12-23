@@ -20,8 +20,11 @@ type baseDirNode struct {
 	attrCache                          // Cached attributes and parent directory
 	children      map[string]fs.Node   // Cached directory entries
 	negativeCache map[string]time.Time // Caches "not found" results: name -> expiry time
-	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache
+	changing      map[string]bool      // names that a delete or a rename on its way to HopsFS takes or gives: see startChange
+	childrenMutex sync.Mutex           // for concurrent read and updates of children/negativeCache/changing
 	dirMutex      sync.Mutex           // One read or write operation on a directory at a time
+	moveMutex     sync.RWMutex         // held while this mount renames the directory, and for reading while an upload makes a file below it: see holdPath
+	writeAccess   passedCheck
 	trackedNode
 }
 
@@ -97,6 +100,61 @@ func (dir *baseDirNode) removeChildIfSame(name string, node fs.Node) bool {
 	return false
 }
 
+// removeAndRetire is removeChildIfSame for a node whose name is no longer its own.
+func (dir *baseDirNode) removeAndRetire(name string, node fs.Node) bool {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if dir.children[name] != node {
+		return false
+	}
+	dir.deleteChildLocked(name)
+	if file, ok := node.(*FileINode); ok {
+		file.setLeft(true)
+	}
+	if tn := trackedOf(node); tn != nil {
+		dir.FileSystem.tracker.retire(tn)
+	}
+	return true
+}
+
+// startChange says that a delete or a rename here changes what name is for, until end is called. The
+// caller starts it before it looks for the file: one that left its folder, which it cannot find, does
+// not get the name back meanwhile (putBack). Its close would bring back what the change took away.
+func (dir *baseDirNode) startChange(name string) (end func()) {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if dir.changing == nil {
+		dir.changing = make(map[string]bool)
+	}
+	dir.changing[name] = true
+	return func() {
+		dir.lockChildrenMutex()
+		defer dir.unlockChildrenMutex()
+		if delete(dir.changing, name); len(dir.changing) == 0 {
+			dir.changing = nil
+		}
+	}
+}
+
+// putBack files node under name again, unless another node has the name, a delete here took it, or a
+// change of the name is on its way.
+func (dir *baseDirNode) putBack(name string, node *FileINode) bool {
+	dir.lockChildrenMutex()
+	defer dir.unlockChildrenMutex()
+
+	if other, ok := dir.children[name]; ok && other != fs.Node(node) || node.unlinked.Load() || dir.changing[name] {
+		return false
+	}
+	if dir.children == nil {
+		dir.children = make(map[string]fs.Node)
+	}
+	dir.children[name] = node
+	node.setLeft(false)
+	return true
+}
+
 func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 	dir.lockChildrenMutex()
 	defer dir.unlockChildrenMutex()
@@ -107,6 +165,10 @@ func (dir *baseDirNode) hasChild(name string, node fs.Node) bool {
 // addOrUpdateChild returns the node cached under name with attrs applied,
 // creating it, with parent as its parent directory, when there is none of the
 // right type.
+//
+// attrs can be older than an open of the file: the listing or lookup was answered
+// before it. So a file that a reader holds stays under its name, also when a listing
+// has a directory there, and its own next stat decides (refreshAttrsFromParent).
 //
 // listed marks a call from a directory listing, whose entries the kernel has
 // not asked for. A node it creates is unreferenced, and when the mount already
@@ -125,8 +187,8 @@ func (dir *baseDirNode) addOrUpdateChild(parent Pather, name string, attrs Attrs
 				return node
 			}
 		case *FileINode:
-			if !isDir && !n.is(nodeDead) {
-				n.setAttrs(attrs)
+			if (!isDir || listed && n.isHeld()) && !n.is(nodeDead) {
+				n.takeStatus(attrs)
 				return node
 			}
 		}
@@ -238,6 +300,14 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 	dir.childrenMutex.Unlock()
 }
 
+// lookUpAgain has the kernel forget which node name is for. It does so outside the request, which may
+// hold the folder's lock in the kernel.
+func (dir *baseDirNode) lookUpAgain(parent Pather, name string) {
+	if invalidate := dir.FileSystem.invalidateEntry; invalidate != nil {
+		go invalidate(parent.(fs.Node), name)
+	}
+}
+
 // refreshAttrsFromParent stats the backend for the node self, whose cached
 // attributes and parent are cache, for an Attr request. It makes no node and
 // puts none in the children map: Attr runs without the parent's lock, beside
@@ -247,11 +317,19 @@ func (dir *baseDirNode) unlockChildrenMutex() {
 // become a directory where self is a file, or the reverse, self is taken out
 // of the map so that the next lookup makes the right node.
 //
+// A file that a reader holds keeps its attributes when its name is gone or is
+// another file's, and leaves the map. Any other error tells nothing about its name,
+// and changes nothing. Callers hold the file's fileMutex, as its Open does, so the
+// answer is not older than the open. It is used under fileHandleMutex, which the
+// first write holds while it copies the file: the node leaves before the copy, or
+// the file has its local copy and the answer is dropped. wait is false for a caller
+// that must not wait for such a copy: then a busy file stays as it is.
+//
 // The stat runs beside renames, so its answer can be about a path that a
 // rename of self or of a directory above it is changing. Writing neither the
 // name nor an absent entry keeps the cost of such an answer to that one
 // request's error, or attributes that expire with the cache.
-func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) error {
+func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string, wait bool) error {
 	name, parent := cache.nameAndParent()
 	dir := baseOf(parent)
 	if dir == nil {
@@ -260,28 +338,48 @@ func refreshAttrsFromParent(cache *attrCache, self fs.Node, operation string) er
 	// parent's own AbsolutePath: a virtual directory answers with its backend path.
 	backendPath := path.Join(parent.AbsolutePath(), name)
 	a, err := dir.FileSystem.getDFSConnector().Stat(backendPath)
+	if file, ok := self.(*FileINode); ok {
+		if wait {
+			file.lockFileHandles()
+		} else if !file.fileHandleMutex.TryLock() {
+			return nil
+		}
+		defer file.unlockFileHandles()
+		if _, local := file.fileProxy.(*LocalRWFileProxy); local {
+			return nil
+		}
+	}
 	if err != nil {
 		logger.Info("Stat failed on backend", logger.Fields{Operation: operation, Path: backendPath, Error: err})
+		if err != syscall.ENOENT && cache.isHeld() {
+			return err
+		}
 		// A rename of self can have filed another node under name since,
 		// which this answer is not about.
-		if dir.removeChildIfSame(name, self) {
-			if tn := trackedOf(self); tn != nil {
-				dir.FileSystem.tracker.retire(tn)
+		removed := dir.removeAndRetire(name, self)
+		if err == syscall.ENOENT && cache.keepsHeld(dir.FileSystem.Clock.Now().Add(CacheAttrsTimeDuration)) {
+			if removed {
+				dir.lookUpAgain(parent, name)
 			}
+			return nil
 		}
 		return err
 	}
-	if a.Mode.IsDir() != cache.attrs().Mode.IsDir() {
-		dir.removeChildIfSame(name, self)
-	}
+	wasDir := cache.attrs().Mode.IsDir()
 	// The name exists, whatever an earlier failed stat recorded.
 	dir.removeNegativeCacheEntry(name)
 	// a.Name is only the last element of backendPath, which a rename may have
 	// changed since: the node keeps the name it has.
-	cache.updateAttrs(func(attrs *Attrs) {
-		a.Name = attrs.Name
-		*attrs = a
-	})
+	if cache.takeStatus(a) {
+		if a.Mode.IsDir() != wasDir {
+			dir.removeChildIfSame(name, self)
+		}
+	} else {
+		cache.keepsHeld(a.Expires)
+		if dir.removeAndRetire(name, self) {
+			dir.lookUpAgain(parent, name)
+		}
+	}
 	logger.Info("Stat successful on backend", logger.Fields{Operation: operation, Path: backendPath, FileSize: a.Size,
 		IsDir: a.Mode.IsDir(), IsRegular: a.Mode.IsRegular()})
 	return nil

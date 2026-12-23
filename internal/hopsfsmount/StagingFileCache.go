@@ -43,6 +43,7 @@ type CacheEntry struct {
 	handle     *os.File
 	size       int64
 	mtime      time.Time // modification time when cached, used to detect upstream changes
+	fileID     uint64    // HopsFS' id of the file when cached, used the same way
 	lruElement *list.Element
 }
 
@@ -89,7 +90,7 @@ func NewStagingFileCache(maxEntries int) *StagingFileCache {
 // If the cache entry is stale (metadata mismatch), it is automatically removed.
 // Moves the entry to the front of the LRU list on successful access.
 // Note: The returned handle is removed from the cache - caller takes ownership.
-func (c *StagingFileCache) Get(hdfsPath string, upstreamSize int64, upstreamMtime time.Time) (*os.File, bool) {
+func (c *StagingFileCache) Get(hdfsPath string, upstreamSize int64, upstreamMtime time.Time, upstreamID uint64) (*os.File, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -106,8 +107,9 @@ func (c *StagingFileCache) Get(hdfsPath string, upstreamSize int64, upstreamMtim
 	}
 
 	// Validate cache entry against upstream metadata
-	// If size or mtime differs, the file was modified by another client
-	if entry.size != upstreamSize || !entry.mtime.Equal(upstreamMtime) {
+	// If size, mtime or id differs, it is another file or another client modified it. Mtime has
+	// whole seconds: only the id tells two files of one size apart that were saved in the same one.
+	if entry.size != upstreamSize || !entry.mtime.Equal(upstreamMtime) || entry.fileID != upstreamID {
 		if c.globalStatsEnabled {
 			c.globalMisses.Add(1)
 		}
@@ -146,7 +148,7 @@ func (c *StagingFileCache) Get(hdfsPath string, upstreamSize int64, upstreamMtim
 // If an entry already exists for this path, it is replaced.
 // The mtime parameter should be the modification time from HopsFS, used
 // to detect if the file was modified by another client.
-func (c *StagingFileCache) Put(hdfsPath string, handle *os.File, size int64, mtime time.Time) {
+func (c *StagingFileCache) Put(hdfsPath string, handle *os.File, size int64, mtime time.Time, fileID uint64) {
 	if c.maxEntries <= 0 {
 		c.discardHandle(hdfsPath, handle)
 		return
@@ -175,6 +177,7 @@ func (c *StagingFileCache) Put(hdfsPath string, handle *os.File, size int64, mti
 		handle:   handle,
 		size:     size,
 		mtime:    mtime,
+		fileID:   fileID,
 	}
 	entry.lruElement = c.lruList.PushFront(entry)
 	c.entries[hdfsPath] = entry
@@ -567,10 +570,11 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 			return nil, nil
 		}
 
-		// Update the file's attributes with upstream metadata so closeStaging can use correct mtime for caching
+		// Update the file's attributes with upstream metadata
 		file.updateAttrs(func(attrs *Attrs) {
 			attrs.Size = upstreamInfo.Size
 			attrs.Mtime = upstreamInfo.Mtime
+			attrs.FileID = upstreamInfo.FileID
 		})
 
 		if checkRead {
@@ -578,7 +582,8 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 				return nil, err
 			}
 		}
-		if cachedFile, ok := c.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
+		if cachedFile, ok := c.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime, upstreamInfo.FileID); ok {
+			file.loadedBase = &upstreamInfo
 			return cachedFile, nil
 		}
 	} else {
@@ -597,6 +602,6 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 	}
 
 	// Download to staging file
-	stagingFile, err := file.newStagingFile(operation, true)
+	stagingFile, err := file.newStagingFile(operation, true, 0)
 	return stagingFile, err
 }

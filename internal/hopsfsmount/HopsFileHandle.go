@@ -20,6 +20,7 @@ type FileHandle struct {
 	fileFlags         fuse.OpenFlags // flags used to creat the file
 	tatalBytesRead    int64
 	totalBytesWritten int64
+	owes              int    // File.flushes + 1 at the last write or truncate: no close or fsync has begun since then (protected by File.dataMutex)
 	fhID              uint64 // file handle id. for debugging only
 }
 
@@ -61,6 +62,7 @@ func (fh *FileHandle) Truncate(size int64) error {
 
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
+	fh.owes = fh.File.flushes + 1
 
 	logger.Info("Truncated file", fh.logInfo(logger.Fields{Operation: Truncate, Bytes: size}))
 	return nil
@@ -114,18 +116,36 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 		return err
 	}
 
-	nw, err := fh.File.fileProxy.WriteAt(req.Data, req.Offset)
+	offset := req.Offset
+	if lrwfp, ok := fh.File.fileProxy.(*LocalRWFileProxy); ok && req.FileFlags&fuse.OpenAppend != 0 && req.Flags&fuse.WriteCache == 0 {
+		// The kernel puts an append at the end it knows, which another client may have moved.
+		info, err := lrwfp.localFile.Stat()
+		if err != nil {
+			logger.Error("Failed to find the end of the staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
+			return err
+		}
+		offset = info.Size()
+	}
+	nw, err := fh.File.fileProxy.WriteAt(req.Data, offset)
 	resp.Size = nw
 	fh.totalBytesWritten += int64(nw)
 	if err != nil {
+		fh.File.loadedBase = nil // part of the data may be in the copy
 		logger.Error("Failed to write to staging file", fh.logInfo(logger.Fields{Operation: Write, Error: err}))
 		return err
 	}
 
+	if offset != req.Offset && fh.File.FileSystem.invalidateData != nil {
+		// The kernel has these bytes in its page at the end it knew. It holds that page until this
+		// request is answered, so the pages go after it.
+		go fh.File.FileSystem.invalidateData(fh.File)
+	}
+
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
+	fh.owes = fh.File.flushes + 1
 
-	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: req.Offset}))
+	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: offset}))
 	return nil
 }
 
@@ -158,7 +178,7 @@ func (fh *FileHandle) Fsync(ctx context.Context, req *fuse.FsyncRequest) error {
 }
 
 // Closes the handle
-// NOTE: Do NOT call flushToDFS here! Data must be uploaded in Flush(), not Release().
+// NOTE: Do NOT call flushToDFS here for what a Flush has seen! Data must be uploaded in Flush(), not Release().
 // Release() is asynchronous - the kernel does NOT wait for it to complete before
 // returning from close(). Only Flush() is synchronous and guarantees data is uploaded
 // before the close() syscall returns. Calling flushToDFS here would mean retries could
@@ -172,9 +192,20 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
 
+	if fh.owes == fh.File.flushes+1 {
+		// Only a map of the file writes after the close, and its program is done with it now, whoever
+		// else has the file open. The close has answered, so an error can go to the log alone.
+		if err := fh.File.flushToDFS(Close); err != nil {
+			logger.Error("The upload of what a map wrote after the close failed", fh.logInfo(logger.Fields{Operation: Close, FileSize: fh.File.attrs().Size, Error: err}))
+		}
+	}
+
 	//close the file handle if it is the last handle
 	fh.File.InvalidateMetadataCache()
-	fh.File.RemoveHandle(fh)
+	if fh.File.RemoveHandle(fh) {
+		// Changes that HopsFS refused went with the copy. Left set, the mark has the close of a later reader upload its own copy.
+		fh.File.isDirty = false
+	}
 
 	if w := fh.File.pendingDFSWriter; w != nil && fh.File.countActiveHandles() == 0 {
 		fh.File.pendingDFSWriter = nil

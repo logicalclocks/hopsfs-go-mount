@@ -5,6 +5,7 @@ package hopsfsmount
 
 import (
 	"os"
+	"path"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +35,12 @@ func newMockedFileSystem(t *testing.T) (*gomock.Controller, *MockHdfsAccessor, *
 	return mockCtrl, connector, root.(*DirINode)
 }
 
+// expectWriteAccess expects the questions of an open for writing: may the user change the folder, and the file.
+func expectWriteAccess(connector *MockHdfsAccessor, file string) {
+	connector.EXPECT().CheckAccess(path.Dir(file), os.FileMode(0o3)).Return(nil)
+	connector.EXPECT().CheckAccess(file, os.FileMode(0o2)).Return(nil)
+}
+
 // openForWrite opens the file at path write-only and writes to it, so that
 // the handle holds a staging copy with data a flush must upload.
 func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, path string) *FileHandle {
@@ -43,6 +50,7 @@ func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, pa
 		return &MockReadSeekCloserWithPseudoRandomContent{FileSize: 5, ReaderStats: &ReaderStats{}}, nil
 	}).Times(2)
 	connector.EXPECT().Stat(path).Return(Attrs{Mode: 0644, Size: 5}, nil)
+	expectWriteAccess(connector, path)
 	h, err := file.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenWriteOnly}, &fuse.OpenResponse{})
 	require.NoError(t, err)
 	handle := h.(*FileHandle)
@@ -52,8 +60,8 @@ func openForWrite(t *testing.T, connector *MockHdfsAccessor, file *FileINode, pa
 
 // expectUpload expects a flush to upload the file at path. uploaded, if not
 // nil, runs when the upload closes its writer, the last backend call of a
-// flush without a staging cache.
-func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path string, uploaded func()) {
+// flush without a staging cache. It returns the call that makes the file.
+func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path string, uploaded func()) *gomock.Call {
 	writer := NewMockHdfsWriter(mockCtrl)
 	writer.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) { return len(p), nil }).AnyTimes()
 	writer.EXPECT().Close().DoAndReturn(func() error {
@@ -62,8 +70,7 @@ func expectUpload(mockCtrl *gomock.Controller, connector *MockHdfsAccessor, path
 		}
 		return nil
 	})
-	connector.EXPECT().Remove(path).Return(nil)
-	connector.EXPECT().CreateFileWithGroup(path, gomock.Any(), true, gomock.Any()).Return(writer, nil)
+	return connector.EXPECT().CreateFileWithGroup(path, gomock.Any(), true, gomock.Any()).Return(writer, nil)
 }
 
 // newMeeting returns a function that each of two goroutines calls once, and
@@ -129,7 +136,7 @@ func TestListingAndFlushOfAFileShareItsAttributes(t *testing.T) {
 }
 
 func TestListingAndTruncateOfAFileShareItsAttributes(t *testing.T) {
-	_, connector, root := newMockedFileSystem(t)
+	mockCtrl, connector, root := newMockedFileSystem(t)
 	file := root.addOrUpdateChildInodeAttrs("test", "f", Attrs{Name: "f", Mode: 0644, Size: 5}).(*FileINode)
 	handle := openForWrite(t, connector, file, "/f")
 
@@ -149,6 +156,7 @@ func TestListingAndTruncateOfAFileShareItsAttributes(t *testing.T) {
 			assert.Nil(t, file.Setattr(nil, &fuse.SetattrRequest{Valid: fuse.SetattrSize, Size: 2}, &fuse.SetattrResponse{}))
 		},
 	)
+	expectUpload(mockCtrl, connector, "/f", nil) // by the release, as no flush came before it
 	assert.Nil(t, handle.Release(nil, nil))
 }
 
@@ -188,9 +196,14 @@ func TestRenameOfADirectoryAndFlushOfAFileInItShareTheDirectorysName(t *testing.
 		meet()
 		return nil
 	})
-	expectUpload(mockCtrl, connector, "/s/x", meet)
+	// A rename holds the folder's path from its start, and an upload would wait for its end to make the file.
+	made := make(chan struct{})
+	expectUpload(mockCtrl, connector, "/s/x", meet).Do(func(string, os.FileMode, bool, string) { close(made) })
 	runConcurrently(
-		func() { assert.Nil(t, root.Rename(nil, &fuse.RenameRequest{OldName: "s", NewName: "s2"}, root)) },
+		func() {
+			<-made
+			assert.Nil(t, root.Rename(nil, &fuse.RenameRequest{OldName: "s", NewName: "s2"}, root))
+		},
 		func() { assert.Nil(t, handle.Flush(nil, nil)) },
 	)
 	assert.Nil(t, handle.Release(nil, nil))
