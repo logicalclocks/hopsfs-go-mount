@@ -26,8 +26,17 @@ func takesName(name string) bool {
 	return true
 }
 
-// checkNewName refuses a new name HopsFS cannot hold with EINVAL, open(2)'s and rename(2)'s error for it.
+// maxNameBytes is the longest name HopsFS takes, in bytes of UTF-8 (dfs.namenode.fs-limits.max-component-length,
+// FSDirectory.verifyMaxComponentLength).
+const maxNameBytes = 255
+
+// checkNewName refuses a new name HopsFS cannot hold with ENAMETOOLONG or EINVAL, open(2)'s and rename(2)'s
+// errors for it.
 func (dir *DirINode) checkNewName(operation, name string) error {
+	if len(name) > maxNameBytes {
+		logger.Warn("Refused a name longer than HopsFS takes", logger.Fields{Operation: operation, Path: dir.AbsolutePathForChild(name)})
+		return syscall.ENAMETOOLONG
+	}
 	if takesName(name) {
 		return nil
 	}

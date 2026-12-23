@@ -117,3 +117,46 @@ func TestTheRuleForNamesIsHopsFSs(t *testing.T) {
 		}
 	})
 }
+
+// longName is a name of n bytes, of letters of two bytes for an even n when two is set.
+func longName(n int, two bool) string {
+	if two {
+		return strings.Repeat("\u00e9", n/2)
+	}
+	return strings.Repeat("n", n)
+}
+
+func TestANameOfUpTo255BytesLands(t *testing.T) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		names := []string{longName(210, false), longName(211, false), longName(254, true), longName(255, false), longName(254, false) + "m"}
+		for i, name := range names {
+			e.writeLocal(name, fmt.Sprint("content ", i))
+			require.NoError(t, os.WriteFile(e.local(name), []byte(fmt.Sprint("version 2 of ", i)), 0644))
+		}
+		for i, name := range names {
+			assert.Equal(t, fmt.Sprint("version 2 of ", i), e.readRemote(name))
+		}
+		infos, err := e.ext.ReadDir(e.dir)
+		require.NoError(t, err)
+		assert.Len(t, infos, len(names))
+	})
+}
+
+func TestANameOver255BytesIsRefusedAtOnce(t *testing.T) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		e.writeLocal("plain", "plain")
+		for _, name := range []string{longName(256, false), longName(256, true)} {
+			start := time.Now()
+			_, err := os.Stat(e.local(name))
+			assert.ErrorIs(t, err, syscall.ENAMETOOLONG, "stat")
+			assert.ErrorIs(t, os.WriteFile(e.local(name), []byte("x"), 0644), syscall.ENAMETOOLONG, "create")
+			assert.ErrorIs(t, os.Mkdir(e.local(name), 0755), syscall.ENAMETOOLONG, "mkdir")
+			assert.ErrorIs(t, os.Rename(e.local("plain"), e.local(name)), syscall.ENAMETOOLONG, "rename")
+			assert.Less(t, time.Since(start), 2*time.Second)
+		}
+		var fs syscall.Statfs_t
+		require.NoError(t, syscall.Statfs(e.local("plain"), &fs))
+		assert.EqualValues(t, 255, fs.Namelen)
+		assert.Equal(t, "plain", e.readRemote("plain"))
+	})
+}

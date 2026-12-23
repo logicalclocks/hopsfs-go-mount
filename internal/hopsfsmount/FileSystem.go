@@ -230,6 +230,7 @@ func (filesystem *FileSystem) Statfs(ctx context.Context, req *fuse.StatfsReques
 		return err
 	}
 	resp.Bsize = 1024
+	resp.Namelen = maxNameBytes
 	resp.Bfree = fsInfo.remaining / uint64(resp.Bsize)
 	resp.Bavail = resp.Bfree
 	resp.Blocks = fsInfo.capacity / uint64(resp.Bsize)

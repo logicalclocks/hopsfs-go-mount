@@ -120,6 +120,9 @@ func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 		return nil, syscall.ENOENT
 	}
 
+	if len(name) > maxNameBytes {
+		return nil, syscall.ENAMETOOLONG
+	}
 	if !takesName(name) {
 		return nil, syscall.ENOENT
 	}
