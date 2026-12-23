@@ -9,45 +9,15 @@ package hopsfsmount
 import (
 	"fmt"
 	"os"
-	"path"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-type namesEnv struct {
-	mnt string            // this test's directory in the mount
-	dir string            // the same on HopsFS
-	acc *HdfsAccessorImpl // another connection to HopsFS
-	ext *hdfs.Client      // its client
-}
-
-func (e *namesEnv) local(name string) string  { return path.Join(e.mnt, name) }
-func (e *namesEnv) remote(name string) string { return path.Join(e.dir, name) }
-
-func withNamesEnv(t *testing.T, fn func(e *namesEnv)) {
-	// HOPSFS_TEST_DIR: a HopsFS directory the test user may write, when that is not the root.
-	base := "/" + strings.Trim(os.Getenv("HOPSFS_TEST_DIR"), "/")
-	require.NoError(t, InitConnectionUser())
-	tlsEnabled, err := testTLSEnabled()
-	require.NoError(t, err)
-	acc, err := NewHdfsAccessor(testNameNodeAddress(), WallClock{}, TLSConfig{TLS: tlsEnabled, RootCABundle: RootCABundle, ClientCertificate: ClientCertificate, ClientKey: ClientKey})
-	require.NoError(t, err)
-	require.NoError(t, acc.EnsureConnected())
-	ext := acc.(*HdfsAccessorImpl).MetadataClient
-	dir := path.Join(base, uniqueTestName("names"))
-	require.NoError(t, ext.Mkdir(dir, 0755))
-	t.Cleanup(func() { ext.RemoveAll(dir) })
-	withMount(t, base, false, func(mnt string, _ HdfsAccessor) {
-		fn(&namesEnv{mnt: path.Join(mnt, path.Base(dir)), dir: dir, acc: acc.(*HdfsAccessorImpl), ext: ext})
-	})
-}
 
 func TestANameHopsFSCannotHoldIsRefusedAtOnce(t *testing.T) {
 	names := map[string]string{
@@ -61,22 +31,22 @@ func TestANameHopsFSCannotHoldIsRefusedAtOnce(t *testing.T) {
 		"not UTF-8":         "caf\xe9.txt",
 		"colon":             "a:b.txt",
 	}
-	steps := map[string]func(e *namesEnv, dir, name string) error{
-		"stat": func(e *namesEnv, dir, name string) error { _, err := os.Stat(e.local(dir + "/" + name)); return err },
-		"save": func(e *namesEnv, dir, name string) error {
+	steps := map[string]func(e *openEnv, dir, name string) error{
+		"stat": func(e *openEnv, dir, name string) error { _, err := os.Stat(e.local(dir + "/" + name)); return err },
+		"save": func(e *openEnv, dir, name string) error {
 			return os.WriteFile(e.local(dir+"/"+name), []byte("x"), 0644)
 		},
-		"mkdir": func(e *namesEnv, dir, name string) error { return os.Mkdir(e.local(dir+"/"+name), 0755) },
-		"rename": func(e *namesEnv, dir, name string) error {
+		"mkdir": func(e *openEnv, dir, name string) error { return os.Mkdir(e.local(dir+"/"+name), 0755) },
+		"rename": func(e *openEnv, dir, name string) error {
 			return os.Rename(e.local(dir+"/plain"), e.local(dir+"/"+name))
 		},
 	}
-	withNamesEnv(t, func(e *namesEnv) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
 		for what, name := range names {
 			for step, fn := range steps {
 				dir := strings.ReplaceAll(what+" "+step, " ", "-")
 				require.NoError(t, os.Mkdir(e.local(dir), 0755))
-				require.NoError(t, os.WriteFile(e.local(dir+"/plain"), []byte("plain"), 0644))
+				e.writeLocal(dir+"/plain", "plain")
 				want := syscall.EINVAL
 				if step == "stat" {
 					want = syscall.ENOENT
@@ -89,17 +59,19 @@ func TestANameHopsFSCannotHoldIsRefusedAtOnce(t *testing.T) {
 				}
 			}
 		}
-		require.NoError(t, os.WriteFile(e.local("caf\u00e9 \u00fc.txt"), []byte("Latin-1"), 0644))
-		b, err := e.ext.ReadFile(e.remote("caf\u00e9 \u00fc.txt"))
-		require.NoError(t, err)
-		assert.Equal(t, "Latin-1", string(b))
+		e.writeLocal("caf\u00e9 \u00fc.txt", "Latin-1")
+		assert.Equal(t, "Latin-1", e.readRemote("caf\u00e9 \u00fc.txt"))
 	})
 }
 
 // The namenode's own refusal, on calls the mount does not check first, under the retries a mount has.
 func TestTheNamenodesRefusalOfANameIsNotTriedAgain(t *testing.T) {
-	withNamesEnv(t, func(e *namesEnv) {
-		dfs := NewFaultTolerantHdfsAccessor(e.acc, NewDefaultRetryPolicy(WallClock{}))
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
+		tlsEnabled, err := testTLSEnabled()
+		require.NoError(t, err)
+		acc, err := NewHdfsAccessor(testNameNodeAddress(), WallClock{}, TLSConfig{TLS: tlsEnabled, RootCABundle: RootCABundle, ClientCertificate: ClientCertificate, ClientKey: ClientKey})
+		require.NoError(t, err)
+		dfs := NewFaultTolerantHdfsAccessor(acc, NewDefaultRetryPolicy(WallClock{}))
 		name := e.remote("\u03b1.txt")
 		calls := map[string]func() error{
 			"stat":   func() error { _, err := dfs.Stat(name); return err },
@@ -125,7 +97,7 @@ func TestTheNamenodesRefusalOfANameIsNotTriedAgain(t *testing.T) {
 // takesName against HopsFS itself: it takes a character exactly when a directory made with it, past
 // the mount, is listed under the name it was given.
 func TestTheRuleForNamesIsHopsFSs(t *testing.T) {
-	withNamesEnv(t, func(e *namesEnv) {
+	withOpenEnv(t, func(t *testing.T, e *openEnv) {
 		given := map[string]bool{}
 		for r := rune(1); r <= 0x17F; r++ {
 			if r == '/' {

@@ -11,70 +11,30 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/colinmarc/hdfs/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-type staleEnv struct {
-	t   *testing.T
-	mnt string       // this test's directory in the mount
-	dir string       // the same on HopsFS
-	ext *hdfs.Client // another HopsFS client
-}
-
-func (e *staleEnv) local(name string) string  { return path.Join(e.mnt, name) }
-func (e *staleEnv) remote(name string) string { return path.Join(e.dir, name) }
-
-func (e *staleEnv) readRemote(name string) string {
-	b, err := e.ext.ReadFile(e.remote(name))
-	require.NoError(e.t, err)
-	return string(b)
-}
-
-func (e *staleEnv) writeLocal(name, content string) {
-	require.NoError(e.t, os.WriteFile(e.local(name), []byte(content), 0644))
-}
-
-func withStaleEnv(t *testing.T, fn func(t *testing.T, e *staleEnv)) {
-	// HOPSFS_TEST_DIR: a HopsFS directory the test user may write, when that is not the root.
-	base := "/" + strings.Trim(os.Getenv("HOPSFS_TEST_DIR"), "/")
-	require.NoError(t, InitConnectionUser())
-	tlsEnabled, err := testTLSEnabled()
-	require.NoError(t, err)
-	acc, err := NewHdfsAccessor(testNameNodeAddress(), WallClock{}, TLSConfig{TLS: tlsEnabled, RootCABundle: RootCABundle, ClientCertificate: ClientCertificate, ClientKey: ClientKey})
-	require.NoError(t, err)
-	require.NoError(t, acc.EnsureConnected())
-	ext := acc.(*HdfsAccessorImpl).MetadataClient
-	dir := path.Join(base, fmt.Sprintf("stale-%d", time.Now().UnixNano()))
-	require.NoError(t, ext.Mkdir(dir, 0755))
-	t.Cleanup(func() { ext.RemoveAll(dir) })
-	withMount(t, base, false, func(mnt string, _ HdfsAccessor) {
-		fn(t, &staleEnv{t: t, mnt: path.Join(mnt, path.Base(dir)), dir: dir, ext: ext})
-	})
-}
-
-func withPageCache(t *testing.T, fn func(t *testing.T, e *staleEnv)) {
+func withPageCache(t *testing.T, fn func(t *testing.T, e *openEnv)) {
 	setForTest(t, &EnablePageCache, true)
 	setForTest(t, &StagingCache, newTestCache(t, 100))
-	withStaleEnv(t, fn)
+	withOpenEnv(t, fn)
 }
 
 // withPageCacheOnly has no staging cache, so an open reads straight from HopsFS, as for a file above 1 MB.
-func withPageCacheOnly(t *testing.T, fn func(t *testing.T, e *staleEnv)) {
+func withPageCacheOnly(t *testing.T, fn func(t *testing.T, e *openEnv)) {
 	setForTest(t, &EnablePageCache, true)
 	setForTest(t, &StagingCache, nil)
-	withStaleEnv(t, fn)
+	withOpenEnv(t, fn)
 }
 
 // saveRemote is another client's save: a new file under the name.
-func (e *staleEnv) saveRemote(name, content string) {
+func (e *openEnv) saveRemote(name, content string) {
 	if err := e.ext.Remove(e.remote(name)); err != nil {
 		require.ErrorIs(e.t, err, os.ErrNotExist)
 	}
@@ -86,7 +46,7 @@ func (e *staleEnv) saveRemote(name, content string) {
 }
 
 // readOnly opens and reads, with no fstat between the two that has the kernel ask for the size.
-func (e *staleEnv) readOnly(name string) string {
+func (e *openEnv) readOnly(name string) string {
 	fd, err := syscall.Open(e.local(name), syscall.O_RDONLY, 0)
 	require.NoError(e.t, err)
 	defer syscall.Close(fd)
@@ -103,9 +63,9 @@ func (e *staleEnv) readOnly(name string) string {
 }
 
 func TestAnOpenSeesWhatAnotherClientSaved(t *testing.T) {
-	for name, with := range map[string]func(*testing.T, func(*testing.T, *staleEnv)){"stagingCache": withPageCache, "remote": withPageCacheOnly} {
+	for name, with := range map[string]func(*testing.T, func(*testing.T, *openEnv)){"stagingCache": withPageCache, "remote": withPageCacheOnly} {
 		t.Run(name, func(t *testing.T) {
-			with(t, func(t *testing.T, e *staleEnv) {
+			with(t, func(t *testing.T, e *openEnv) {
 				for i, size := range []int{100, 9000, 9000, 50, 70000} {
 					want := strings.Repeat(string(rune('a'+i)), size)
 					e.saveRemote("f", want)
@@ -119,7 +79,7 @@ func TestAnOpenSeesWhatAnotherClientSaved(t *testing.T) {
 }
 
 func TestAppendsOfTwoClientsBothStay(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		want := "row 0\n"
 		e.saveRemote("log", want)
 		require.Equal(t, want, e.readOnly("log"))
@@ -140,7 +100,7 @@ func TestAppendsOfTwoClientsBothStay(t *testing.T) {
 
 // A program appends after another client made the file longer, and reads back through the same handle.
 func TestAnAppendIsReadBackWhereItIs(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		e.saveRemote("f", strings.Repeat("o", 10))
 		e.readOnly("f")
 		theirs, mine := strings.Repeat("s", 20010), strings.Repeat("n", 65536)
@@ -167,7 +127,7 @@ func TestAnAppendIsReadBackWhereItIs(t *testing.T) {
 
 // A program takes O_APPEND off its handle, and writes where it seeks to.
 func TestAWriteAfterTheAppendFlagIsTakenOff(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		e.saveRemote("f", "0123456789")
 		f, err := os.OpenFile(e.local("f"), os.O_RDWR|os.O_APPEND, 0)
 		require.NoError(t, err)
@@ -187,7 +147,7 @@ func TestAWriteAfterTheAppendFlagIsTakenOff(t *testing.T) {
 func TestAListingDoesNotMakeAnOldCopyTheNewVersion(t *testing.T) {
 	for _, listing := range []string{"none", "ls", "ls -l"} {
 		t.Run(listing, func(t *testing.T) {
-			withPageCache(t, func(t *testing.T, e *staleEnv) {
+			withPageCache(t, func(t *testing.T, e *openEnv) {
 				theirs := strings.Repeat("s", 4096)
 				e.saveRemote("f", strings.Repeat("o", 4096))
 				f, err := os.Open(e.local("f"))
@@ -221,7 +181,7 @@ func TestAListingDoesNotMakeAnOldCopyTheNewVersion(t *testing.T) {
 
 // HopsFS refuses the upload of a changed file and keeps the old one: a later open reads what HopsFS has.
 func TestBytesThatHopsFSRefusedAreNotReadAgain(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		e.saveRemote("f", "old!")
 		f, err := os.OpenFile(e.local("f"), os.O_RDWR, 0)
 		require.NoError(t, err)
@@ -251,7 +211,7 @@ func TestBytesThatHopsFSRefusedAreNotReadAgain(t *testing.T) {
 // A program that saves a state file twice within a second reads the second version, though both have
 // one size, one path and one mtime in whole seconds.
 func TestAFolderSwappedWithinASecondIsReadAnew(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		for i := 0; i < 12; i++ {
 			want := fmt.Sprintf("version %02d", i)
 			require.NoError(t, os.Mkdir(e.local("m.tmp"), 0755))
@@ -267,7 +227,7 @@ func TestAFolderSwappedWithinASecondIsReadAnew(t *testing.T) {
 }
 
 func TestAReadKeepsTheTimeOfTheFile(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		e.saveRemote("f", "content")
 		before, err := os.Stat(e.local("f"))
 		require.NoError(t, err)
@@ -286,12 +246,12 @@ func TestAReadKeepsTheTimeOfTheFile(t *testing.T) {
 
 func TestATimeThatAProgramSetsIsKept(t *testing.T) {
 	want := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
-	mtimeOf := func(e *staleEnv, name string) time.Time {
+	mtimeOf := func(e *openEnv, name string) time.Time {
 		fi, err := e.ext.Stat(e.remote(name))
 		require.NoError(e.t, err)
 		return fi.ModTime().UTC()
 	}
-	withPageCache(t, func(t *testing.T, e *staleEnv) {
+	withPageCache(t, func(t *testing.T, e *openEnv) {
 		e.writeLocal("closed", "x")
 		require.NoError(t, os.Chtimes(e.local("closed"), want, want))
 		assert.Equal(t, want, mtimeOf(e, "closed"))
