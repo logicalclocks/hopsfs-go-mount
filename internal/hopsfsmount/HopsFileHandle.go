@@ -20,6 +20,7 @@ type FileHandle struct {
 	fileFlags         fuse.OpenFlags // flags used to creat the file
 	tatalBytesRead    int64
 	totalBytesWritten int64
+	owes              int    // File.flushes + 1 at the last write: no close or fsync has begun since then (protected by File.dataMutex)
 	fhID              uint64 // file handle id. for debugging only
 }
 
@@ -141,6 +142,7 @@ func (fh *FileHandle) Write(ctx context.Context, req *fuse.WriteRequest, resp *f
 
 	// Mark file as dirty (protected by dataMutex we're holding)
 	fh.File.markDirty()
+	fh.owes = fh.File.flushes + 1
 
 	logger.Trace("Write data to staging file", fh.logInfo(logger.Fields{Operation: Write, Bytes: nw, ReqOffset: offset}))
 	return nil
@@ -189,11 +191,11 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 	fh.File.lockData()
 	defer fh.File.unlockData()
 
-	if fh.File.owed && fh.File.countActiveHandles() == 1 {
-		// Only a map of the file writes after the last close. That close has answered, so an error
-		// can go to the log alone.
+	if fh.owes == fh.File.flushes+1 {
+		// Only a map of the file writes after the close, and its program is done with it now, whoever
+		// else has the file open. The close has answered, so an error can go to the log alone.
 		if err := fh.File.flushToDFS(Close); err != nil {
-			logger.Error("What a map wrote after the close is lost, as its upload failed", fh.logInfo(logger.Fields{Operation: Close, FileSize: fh.File.attrs().Size, Error: err}))
+			logger.Error("The upload of what a map wrote after the close failed", fh.logInfo(logger.Fields{Operation: Close, FileSize: fh.File.attrs().Size, Error: err}))
 		}
 	}
 

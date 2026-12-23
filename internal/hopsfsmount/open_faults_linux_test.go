@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -409,21 +410,39 @@ func TestTheCloseOfAFileMadeReadOnlyLands(t *testing.T) {
 }
 
 // A program maps a file for shared writing, closes it and writes through the map. The kernel sends
-// those bytes after the close.
+// those bytes after the close. The program is a process of its own: a page that this one waits for would
+// stop the mount too, which it serves.
 func TestAWriteThroughAMapAfterTheCloseLands(t *testing.T) {
-	withPageCache(t, func(t *testing.T, e *openEnv) {
-		e.saveRemote("f", strings.Repeat("o", 8192))
-		fd, err := syscall.Open(e.local("f"), syscall.O_RDWR, 0)
+	const mapped = "HOPSFS_TEST_MAPPED_FILE"
+	if name := os.Getenv(mapped); name != "" {
+		fd, err := syscall.Open(name, syscall.O_RDWR, 0)
 		require.NoError(t, err)
 		m, err := syscall.Mmap(fd, 0, 8192, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 		require.NoError(t, err)
 		require.NoError(t, syscall.Close(fd))
 		copy(m[4096:], "NEW")
 		require.NoError(t, syscall.Munmap(m))
-		want := strings.Repeat("o", 4096) + "NEW" + strings.Repeat("o", 4093)
-		assert.Eventually(t, func() bool { b, err := e.ext.ReadFile(e.remote("f")); return err == nil && string(b) == want },
-			10*time.Second, 100*time.Millisecond, "f on HopsFS")
-	})
+		return
+	}
+	for _, besideAReader := range []bool{false, true} {
+		t.Run(fmt.Sprintf("besideAReader=%v", besideAReader), func(t *testing.T) {
+			withPageCache(t, func(t *testing.T, e *openEnv) {
+				e.saveRemote("f", strings.Repeat("o", 8192))
+				if besideAReader { // it stays open, and has nothing to do with the write
+					r, err := os.Open(e.local("f"))
+					require.NoError(t, err)
+					defer r.Close()
+				}
+				program := exec.Command(os.Args[0], "-test.run=^TestAWriteThroughAMapAfterTheCloseLands$")
+				program.Env = append(os.Environ(), mapped+"="+e.local("f"))
+				out, err := program.CombinedOutput()
+				require.NoError(t, err, "%s", out)
+				want := strings.Repeat("o", 4096) + "NEW" + strings.Repeat("o", 4093)
+				assert.Eventually(t, func() bool { b, err := e.ext.ReadFile(e.remote("f")); return err == nil && string(b) == want },
+					10*time.Second, 100*time.Millisecond, "f on HopsFS")
+			})
+		})
+	}
 }
 
 // halfReader reads the file on HopsFS and ends half way, as when the connection ends.
