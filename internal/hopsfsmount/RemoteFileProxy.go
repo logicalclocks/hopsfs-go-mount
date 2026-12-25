@@ -36,6 +36,9 @@ func (p *RemoteROFileProxy) ReadAt(b []byte, off int64) (int, error) {
 		logger.Error("WriteAt. Negative offset", logger.Fields{Path: p.file.AbsolutePath()})
 		return 0, syscall.EINVAL
 	}
+	if r, ok := p.hdfsReader.(*HdfsReader); ok && off >= r.Size() {
+		return 0, io.EOF // the client refuses to seek there
+	}
 	maxBytesToRead := len(b)
 
 	if err := p.hdfsReader.Seek(off); err != nil {
