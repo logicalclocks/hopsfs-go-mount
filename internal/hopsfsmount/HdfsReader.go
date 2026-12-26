@@ -51,6 +51,9 @@ func (hr *HdfsReader) Position() (int64, error) {
 	return actualPos, nil
 }
 
+// Size is the length of the file when it was opened
+func (hr *HdfsReader) Size() int64 { return hr.BackendReader.Stat().Size() }
+
 // Closes the stream
 func (hr *HdfsReader) Close() error {
 	return unwrapAndTranslateError(hr.BackendReader.Close())
