@@ -181,7 +181,7 @@ func TestListingAttrsWindowIntegration(t *testing.T) {
 		if err := hdfsAccessor.Mkdir(hdfsDir, os.ModeDir|os.FileMode(0755)); err != nil {
 			t.Fatalf("Backend Mkdir failed: %v", err)
 		}
-		defer hdfsAccessor.Remove(hdfsDir)
+		defer os.RemoveAll(testDir)
 		writeBackend := func(name string, mode os.FileMode, data string) {
 			writer, err := hdfsAccessor.CreateFile(filepath.Join(hdfsDir, name), mode, true)
 			if err != nil {
@@ -555,6 +555,7 @@ func TestRename1(t *testing.T) {
 		file2 = filepath.Join(dir, uniqueTestName("file2"))
 		rmDir(t, dir)
 		mkdir(t, dir)
+		defer os.RemoveAll(dir)
 		t.Run("test2", func(t *testing.T) {
 			renameTestInt(t, file1, file2)
 		})
