@@ -120,6 +120,7 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 	acc := NewMockHdfsAccessor(ctrl)
 	acc.EXPECT().TryReserve().Return(true).AnyTimes()
 	acc.EXPECT().Close().Return(nil).AnyTimes()
+	acc.EXPECT().CheckAccess(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	acc.EXPECT().Stat(gomock.Any()).DoAndReturn(func(path string) (Attrs, error) {
 		if f.onStat != nil {
 			f.onStat(path)
@@ -442,16 +443,36 @@ func TestStagingCopyOfAFileReplacedRightAfterItsUploadIsNotCached(t *testing.T) 
 	assert.Equal(t, "NEW BYTES", f.read("/f"))
 }
 
-// A listing gives the open node the attributes of the file that replaced it.
-func TestStagingCopyIsNotCachedUnderTheAttributesOfAnotherFile(t *testing.T) {
+// The file that replaced the cached one has its size and its mtime, and other bytes.
+func TestCachedStagingCopyIsNotTakenForAFileWithAnotherId(t *testing.T) {
 	f := newFakeHopsFSWithCache(t, NewStagingFileCache(10))
 	h := f.savedThenChanged("f")
 	require.NoError(t, h.Flush(nil, nil))
-	replacement := f.put("/f", "NEW BYTES")
-	f.root.addOrUpdateChild(f.root, "f", Attrs{Name: "f", Mode: os.FileMode(0644), Inode: replacement, Size: 9}, true)
-
 	require.NoError(t, h.Release(nil, nil))
-	assert.False(t, StagingCache.Contains("/f"))
+	require.True(t, StagingCache.Contains("/f"))
+	replacement := f.put("/f", "NEW BYTES")
+
+	reopened, err := h.File.Open(nil, &fuse.OpenRequest{Flags: fuse.OpenReadWrite}, &fuse.OpenResponse{})
+	require.NoError(t, err)
+	read := &fuse.ReadResponse{Data: make([]byte, 64)}
+	require.NoError(t, reopened.(*FileHandle).Read(nil, &fuse.ReadRequest{Offset: 0, Size: 64}, read))
+	assert.Equal(t, "NEW BYTES", string(read.Data))
+	assert.Equal(t, replacement, h.File.stagedFileID.Load())
+	assert.NoError(t, reopened.(*FileHandle).Release(nil, nil))
+}
+
+// The create of a first attempt failed, and another client makes the file after the retry has
+// found the path absent: the retry has nothing to remove.
+func TestFlushRetryRemovesNothingFromAPathItFoundAbsent(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.failCreate = 1
+	f.afterFailedCreate = func() { f.beforeCreate = func() { f.put("/f", "new") } }
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Equal(t, []string{"REMOVE /f"}, f.calls)
+	assert.Equal(t, "new", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
 }
 
 // Another client makes the file between the flush's remove and its create.

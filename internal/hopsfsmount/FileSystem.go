@@ -273,17 +273,17 @@ func (filesystem *FileSystem) getDFSConnector() HdfsAccessor {
 	}
 }
 
-// renameSettleWait bounds how long a flush that found its path gone waits for the renames under
-// way in this mount. A rename is one namenode call and the move of a node.
+// renameSettleWait bounds how long a flush that found its path gone keeps checking while renames
+// are under way in this mount. A rename is one namenode call and the move of a node.
 const renameSettleWait = 5 * time.Second
 
 // awaitRenames waits until no rename through this mount is between its HopsFS call and the move
-// of the renamed node, at most renameSettleWait, and reports whether it saw one.
-func (filesystem *FileSystem) awaitRenames() bool {
+// of the renamed node, at most until deadline, and reports whether it saw one.
+func (filesystem *FileSystem) awaitRenames(deadline time.Time) bool {
 	if filesystem.renamesInFlight.Load() == 0 {
 		return false
 	}
-	for deadline := time.Now().Add(renameSettleWait); filesystem.renamesInFlight.Load() > 0 && time.Now().Before(deadline); {
+	for filesystem.renamesInFlight.Load() > 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	return true
