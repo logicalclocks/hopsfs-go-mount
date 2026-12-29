@@ -307,7 +307,8 @@ func (file *FileINode) hasLostName(operation string) (lost bool, absent bool, er
 		if err != nil && err != syscall.ENOENT {
 			return false, false, err
 		}
-		if (err == nil && current.Inode == id) || (err != nil && file.removedForFlush) {
+		// An id of 0 is a namenode that sent none: nothing to compare with.
+		if (err == nil && (current.Inode == id || current.Inode == 0)) || (err != nil && file.removedForFlush) {
 			file.nameLost.Store(false)
 			return false, err != nil, nil
 		}
