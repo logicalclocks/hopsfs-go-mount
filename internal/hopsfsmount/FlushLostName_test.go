@@ -32,6 +32,9 @@ type fakeHopsFS struct {
 	afterFailedCreate func() // runs once, when a create has failed
 	afterRemove       func() // runs once, when a remove was carried out: its answer is then lost
 	afterUpload       func() // runs once, when an upload was completed
+	beforeCreate      func() // runs once, when a create arrives
+	afterRename       func() // runs once, when a rename was carried out and its answer not yet given
+	onStat            func(path string)
 }
 
 // once returns the hook and clears it.
@@ -118,6 +121,9 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 	acc.EXPECT().TryReserve().Return(true).AnyTimes()
 	acc.EXPECT().Close().Return(nil).AnyTimes()
 	acc.EXPECT().Stat(gomock.Any()).DoAndReturn(func(path string) (Attrs, error) {
+		if f.onStat != nil {
+			f.onStat(path)
+		}
 		id, ok := f.ids[path]
 		if !ok {
 			return Attrs{}, syscall.ENOENT
@@ -125,7 +131,11 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 		return Attrs{Name: path, Mode: os.FileMode(0644), Inode: id, Size: uint64(len(f.content[id]))}, nil
 	}).AnyTimes()
 	acc.EXPECT().CreateFileWithGroup(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(path string, _ os.FileMode, _ bool, _ string) (HdfsWriter, error) {
+		func(path string, _ os.FileMode, overwrite bool, _ string) (HdfsWriter, error) {
+			once(&f.beforeCreate)()
+			if _, exists := f.ids[path]; exists && !overwrite {
+				return nil, syscall.EEXIST
+			}
 			if f.failCreate > 0 {
 				f.failCreate--
 				once(&f.afterFailedCreate)()
@@ -162,6 +172,7 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 		f.drop(to)
 		delete(f.ids, from)
 		f.ids[to] = id
+		once(&f.afterRename)()
 		return nil
 	}).AnyTimes()
 
@@ -441,4 +452,39 @@ func TestStagingCopyIsNotCachedUnderTheAttributesOfAnotherFile(t *testing.T) {
 
 	require.NoError(t, h.Release(nil, nil))
 	assert.False(t, StagingCache.Contains("/f"))
+}
+
+// Another client makes the file between the flush's remove and its create.
+func TestFlushLeavesAFileAnotherClientMadeAfterItsRemove(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.beforeCreate = func() { f.put("/f", "new") }
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Equal(t, []string{"REMOVE /f"}, f.calls)
+	assert.Equal(t, "new", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// HopsFS has renamed the file and the mount has not moved its node yet: a flush that stats the
+// old path then must not take the file for deleted.
+func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	flushed := make(chan error, 1)
+	statted := make(chan struct{})
+	f.onStat = func(path string) {
+		if path == "/f" {
+			close(statted)
+		}
+	}
+	f.afterRename = func() {
+		go func() { flushed <- h.Flush(nil, nil) }()
+		<-statted
+	}
+
+	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "f", NewName: "g"}, f.root))
+	assert.NoError(t, <-flushed)
+	assert.Equal(t, "OLD BYTES", f.read("/g"))
+	assert.NoError(t, h.Release(nil, nil))
 }

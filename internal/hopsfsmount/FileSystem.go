@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 )
 
 type FileSystem struct {
@@ -37,6 +38,7 @@ type FileSystem struct {
 	RetryPolicy         *RetryPolicy             // Retry policy for failed backend operations
 	Clock               Clock                    // interface to get wall clock time
 	FsInfo              FsInfo                   // Usage of HDFS, including capacity, remaining, used sizes.
+	renamesInFlight     atomic.Int32             // renames between their HopsFS call and the move of the renamed node
 
 	closeOnUnmount            []io.Closer     // list of opened files (zip archives) to be closed on unmount
 	closeOnUnmountLock        sync.Mutex      // mutex to protect closeOnUnmount
@@ -269,4 +271,20 @@ func (filesystem *FileSystem) getDFSConnector() HdfsAccessor {
 		time.Sleep(wait)
 		wait = min(2*wait, maxConnectorWait)
 	}
+}
+
+// renameSettleWait bounds how long a flush that found its path gone waits for the renames under
+// way in this mount. A rename is one namenode call and the move of a node.
+const renameSettleWait = 5 * time.Second
+
+// awaitRenames waits until no rename through this mount is between its HopsFS call and the move
+// of the renamed node, at most renameSettleWait, and reports whether it saw one.
+func (filesystem *FileSystem) awaitRenames() bool {
+	if filesystem.renamesInFlight.Load() == 0 {
+		return false
+	}
+	for deadline := time.Now().Add(renameSettleWait); filesystem.renamesInFlight.Load() > 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	return true
 }
