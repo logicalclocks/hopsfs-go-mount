@@ -174,13 +174,7 @@ func (fh *FileHandle) Release(_ context.Context, _ *fuse.ReleaseRequest) error {
 
 	//close the file handle if it is the last handle
 	fh.File.InvalidateMetadataCache()
-	nameLost := fh.File.nameLost.Load()
 	fh.File.RemoveHandle(fh)
-	if nameLost && fh.File.countActiveHandles() == 0 {
-		// The changes a flush refused with ESTALE end with the last handle: left dirty, the
-		// next open of this node would upload the copy it loads.
-		fh.File.isDirty = false
-	}
 
 	if w := fh.File.pendingDFSWriter; w != nil && fh.File.countActiveHandles() == 0 {
 		fh.File.pendingDFSWriter = nil

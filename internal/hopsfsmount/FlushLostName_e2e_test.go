@@ -136,6 +136,7 @@ func TestCloseOfAFileReplacedByAnotherClientFailsAndLeavesTheNewFile(t *testing.
 		e.otherClientWrites("f.new", "new")
 		require.NoError(t, e.other.MetadataClient.Rename(e.remote("f.new"), e.remote("f")))
 
+		assert.ErrorIs(t, f.Sync(), syscall.ESTALE)
 		assert.ErrorIs(t, f.Close(), syscall.ESTALE)
 		assert.Equal(t, "new", e.onHopsFS("f"))
 	})

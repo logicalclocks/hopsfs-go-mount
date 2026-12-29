@@ -569,6 +569,7 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 
 		// Update the file's attributes with upstream metadata so closeStaging can use correct mtime for caching
 		file.updateAttrs(func(attrs *Attrs) {
+			attrs.Inode = upstreamInfo.Inode
 			attrs.Size = upstreamInfo.Size
 			attrs.Mtime = upstreamInfo.Mtime
 		})

@@ -26,7 +26,22 @@ type fakeHopsFS struct {
 	ids        map[string]uint64 // path -> file id
 	content    map[uint64]string // file id -> bytes of a live file
 	calls      []string
-	failCreate int // creates still to fail with EIO
+	failCreate int  // creates still to fail with EIO
+	noIDs      bool // readers and writers know no file id, as with a namenode that sends none
+
+	afterFailedCreate func() // runs once, when a create has failed
+	afterRemove       func() // runs once, when a remove was carried out: its answer is then lost
+	afterUpload       func() // runs once, when an upload was completed
+}
+
+// once returns the hook and clears it.
+func once(hook *func()) func() {
+	h := *hook
+	*hook = nil
+	if h == nil {
+		return func() {}
+	}
+	return h
 }
 
 type fakeWriter struct {
@@ -35,7 +50,12 @@ type fakeWriter struct {
 	path string
 }
 
-func (w *fakeWriter) FileId() uint64   { return w.id }
+func (w *fakeWriter) FileId() uint64 {
+	if w.fs.noIDs {
+		return 0
+	}
+	return w.id
+}
 func (w *fakeWriter) Seek(int64) error { return syscall.ENOSYS }
 func (w *fakeWriter) Flush() error     { return syscall.ENOSYS }
 func (w *fakeWriter) Truncate() error  { return syscall.ENOSYS }
@@ -54,6 +74,7 @@ func (w *fakeWriter) Close() error {
 		return syscall.EIO
 	}
 	w.fs.calls = append(w.fs.calls, fmt.Sprintf("UPLOADED %s %q", w.path, w.fs.content[w.id]))
+	once(&w.fs.afterUpload)()
 	return nil
 }
 
@@ -77,9 +98,18 @@ func (r *fakeReader) Read(b []byte) (int, error) {
 }
 
 func newFakeHopsFS(t *testing.T) *fakeHopsFS {
+	return newFakeHopsFSWithCache(t, nil)
+}
+
+func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 	originalCache := StagingCache
-	t.Cleanup(func() { StagingCache = originalCache })
-	StagingCache = nil
+	t.Cleanup(func() {
+		if cache != nil {
+			cache.Shutdown()
+		}
+		StagingCache = originalCache
+	})
+	StagingCache = cache
 
 	f := &fakeHopsFS{t: t, nextID: 100, ids: map[string]uint64{}, content: map[uint64]string{}}
 	ctrl := gomock.NewController(t)
@@ -98,6 +128,7 @@ func newFakeHopsFS(t *testing.T) *fakeHopsFS {
 		func(path string, _ os.FileMode, _ bool, _ string) (HdfsWriter, error) {
 			if f.failCreate > 0 {
 				f.failCreate--
+				once(&f.afterFailedCreate)()
 				return nil, syscall.EIO
 			}
 			f.calls = append(f.calls, "CREATE "+path)
@@ -108,11 +139,21 @@ func newFakeHopsFS(t *testing.T) *fakeHopsFS {
 		if !ok {
 			return nil, syscall.ENOENT
 		}
+		if f.noIDs {
+			return &fakeReader{content: f.content[id]}, nil
+		}
 		return &fakeReader{id: id, content: f.content[id]}, nil
 	}).AnyTimes()
 	acc.EXPECT().Remove(gomock.Any()).DoAndReturn(func(path string) error {
+		if _, ok := f.ids[path]; !ok {
+			return syscall.ENOENT
+		}
 		f.calls = append(f.calls, "REMOVE "+path)
 		f.drop(path)
+		if f.afterRemove != nil {
+			once(&f.afterRemove)()
+			return syscall.EIO
+		}
 		return nil
 	}).AnyTimes()
 	acc.EXPECT().Rename2(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(from, to string, _ hdfs.RenameOptions) error {
@@ -223,6 +264,7 @@ func TestFlushOfAFileReplacedByAnotherClientFailsWithESTALE(t *testing.T) {
 	assert.NoError(t, h.Release(nil, nil))
 	assert.Empty(t, f.calls)
 	assert.Equal(t, "new", f.read("/f"))
+	assert.False(t, h.File.isDirty, "the refused changes end with the last handle")
 }
 
 func TestFlushOfAFileDeletedByAnotherClientFailsWithESTALE(t *testing.T) {
@@ -289,4 +331,114 @@ func TestFlushOfAnOpenedFileReplacedByAnotherClientFailsWithESTALE(t *testing.T)
 	assert.NoError(t, h.Release(nil, nil))
 	assert.Empty(t, f.calls)
 	assert.Equal(t, "new", f.read("/f"))
+}
+
+// The flush removed the path and its create failed. Another client makes the file before the
+// retry: the retry must not take the path for its own.
+func TestFlushRetryLeavesAFileAnotherClientMadeAfterAFailedCreate(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.failCreate = 1
+	f.afterFailedCreate = func() { f.put("/f", "new") }
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Equal(t, []string{"REMOVE /f"}, f.calls)
+	assert.Equal(t, "new", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// The failed create ends the flush, and another client makes the file before the next fsync.
+func TestFlushAfterAFailedFlushLeavesAFileAnotherClientMadeSince(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.failCreate = 1000
+	require.Error(t, h.Flush(nil, nil))
+	f.failCreate = 0
+	f.put("/f", "new")
+	f.calls = nil
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Empty(t, f.calls)
+	assert.Equal(t, "new", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+func TestFlushRetryAfterALostRemoveAnswerLeavesAFileAnotherClientMadeSince(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.afterRemove = func() { f.put("/f", "new") }
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Equal(t, []string{"REMOVE /f"}, f.calls)
+	assert.Equal(t, "new", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+func TestFlushRetryAfterALostRemoveAnswerUploads(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.afterRemove = func() {}
+
+	assert.NoError(t, h.Flush(nil, nil))
+	assert.Equal(t, "OLD BYTES", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// A new file that no write followed: its close completes it on HopsFS.
+func TestFlushOfAnEmptyNewFileDeletedByAnotherClientFailsWithESTALE(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.create("f")
+	f.drop("/f")
+	f.calls = nil
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.NoError(t, h.Release(nil, nil))
+	assert.Empty(t, f.calls)
+	assert.Empty(t, f.ids)
+}
+
+// Without a file id there is nothing to compare, and the flush uploads as it did before.
+func TestFlushWithoutAFileIdUploads(t *testing.T) {
+	f := newFakeHopsFS(t)
+	f.noIDs = true
+	h := f.savedThenChanged("f")
+	f.put("/f", "new")
+
+	assert.NoError(t, h.Flush(nil, nil))
+	assert.Equal(t, "OLD BYTES", f.read("/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+func TestStagingCopyIsCachedAfterItsUpload(t *testing.T) {
+	f := newFakeHopsFSWithCache(t, NewStagingFileCache(10))
+	h := f.savedThenChanged("f")
+
+	require.NoError(t, h.Flush(nil, nil))
+	require.NoError(t, h.Release(nil, nil))
+	assert.True(t, StagingCache.Contains("/f"))
+}
+
+// Another client replaces the file between the upload and the stat that follows it. That stat's
+// size and mtime are the replacement's: with them the cache would take the old copy for it.
+func TestStagingCopyOfAFileReplacedRightAfterItsUploadIsNotCached(t *testing.T) {
+	f := newFakeHopsFSWithCache(t, NewStagingFileCache(10))
+	h := f.savedThenChanged("f")
+	f.afterUpload = func() { f.put("/f", "NEW BYTES") }
+
+	require.NoError(t, h.Flush(nil, nil))
+	require.NoError(t, h.Release(nil, nil))
+	assert.False(t, StagingCache.Contains("/f"))
+	assert.Equal(t, "NEW BYTES", f.read("/f"))
+}
+
+// A listing gives the open node the attributes of the file that replaced it.
+func TestStagingCopyIsNotCachedUnderTheAttributesOfAnotherFile(t *testing.T) {
+	f := newFakeHopsFSWithCache(t, NewStagingFileCache(10))
+	h := f.savedThenChanged("f")
+	require.NoError(t, h.Flush(nil, nil))
+	replacement := f.put("/f", "NEW BYTES")
+	f.root.addOrUpdateChild(f.root, "f", Attrs{Name: "f", Mode: os.FileMode(0644), Inode: replacement, Size: 9}, true)
+
+	require.NoError(t, h.Release(nil, nil))
+	assert.False(t, StagingCache.Contains("/f"))
 }

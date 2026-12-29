@@ -64,12 +64,12 @@ type FileINode struct {
 	// handle was open (HABLE-465). The staging copy stays usable through the open handles and is
 	// never uploaded or cached, as on a local filesystem. Cleared when the last handle closes.
 	unlinked atomic.Bool
-	// A flush found the path gone or naming another HopsFS file, changed by another client. The
-	// staging copy is not uploaded or cached and a flush of changes fails with ESTALE. Cleared
-	// when the last handle closes.
+	// The last check found the path gone or naming another HopsFS file, changed by another
+	// client: the staging copy was not uploaded and is not cached. Every flush of changes checks
+	// again. Cleared when the last handle closes.
 	nameLost atomic.Bool
-	// A flush removed the path and has not created it again yet, so a retry that finds the path
-	// absent, or holding a file whose create answer was lost, goes on. Protected by dataMutex.
+	// A flush called Remove on the path and has not created the file again since, so the path
+	// being absent does not mean another client deleted it. Protected by dataMutex.
 	removedForFlush bool
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
@@ -188,7 +188,7 @@ func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
 		// If caching is enabled and this is a LocalRWFileProxy, add to cache
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() && !file.nameLost.Load() {
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && file.stagingIsCacheable() {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
@@ -204,12 +204,16 @@ func (file *FileINode) closeStaging() {
 			}
 		}
 		file.fileProxy = nil
+		if file.nameLost.Load() {
+			// The changes a flush refused with ESTALE end with the last handle. Left dirty, the
+			// next open of this node would upload the copy it loads. Release holds dataMutex.
+			file.isDirty = false
+		}
 		file.stagedFileID.Store(0)
 		file.unlinked.Store(false)
 		file.nameLost.Store(false)
 		file.removedForFlush = false
-		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
-		// isDirty should only be cleared by successful flush (which holds dataMutex)
+		// Note: isDirty is otherwise only cleared by a successful flush (which holds dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
 	}
 }
@@ -227,9 +231,6 @@ func (file *FileINode) flushToDFS(operation string) error {
 		file.isDirty = false
 		return nil
 	}
-	if file.nameLost.Load() && file.isDirty {
-		return syscall.ESTALE
-	}
 	// Check dirty flag (already protected by dataMutex held by caller)
 	if !file.isDirty {
 		// If there's a pending writer from file creation (e.g. touch or empty file),
@@ -240,7 +241,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 			file.pendingDFSWriter = nil
 			if err != nil {
 				if lost, _ := file.hasLostName(operation); lost {
-					return nil
+					return syscall.ESTALE
 				}
 				logger.Error("Failed to close pending DFS writer during flush", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 				return err
@@ -283,25 +284,32 @@ func (file *FileINode) flushToDFS(operation string) error {
 }
 
 // errNameLost is flushAttempt's answer when the path no longer names the file the staging copy
-// belongs to: nothing was uploaded. flushToDFS turns it into success when this mount deleted or
-// replaced the file, and into ESTALE when another client did.
+// belongs to: the upload was not started, or was given up. flushToDFS turns it into success when
+// this mount deleted or replaced the file, and into ESTALE when another client did.
 var errNameLost = errors.New("the path no longer names the open file")
 
 // hasLostName reports whether the path is gone, or names another HopsFS file than the one the
-// staging copy belongs to, and records that. With no known file id it reports false. A stat that
-// fails for another reason than a missing path is returned and nothing is recorded.
-// Caller holds dataMutex.
+// staging copy belongs to, and records the answer in nameLost. A path that is absent after the
+// flush's own remove is not lost; a file found there is, whoever made it. With no known file id
+// it reports false. A stat that fails for another reason than a missing path is returned and
+// nothing is recorded. Caller holds dataMutex.
 func (file *FileINode) hasLostName(operation string) (bool, error) {
 	id := file.stagedFileID.Load()
 	if id == 0 {
 		return false, nil
 	}
-	current, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
+	statPath := file.AbsolutePath()
+	current, err := file.FileSystem.getDFSConnector().Stat(statPath)
 	if err != nil && err != syscall.ENOENT {
 		return false, err
 	}
-	if err == nil && current.Inode == id {
+	if (err == nil && current.Inode == id) || (err != nil && file.removedForFlush) {
+		file.nameLost.Store(false)
 		return false, nil
+	}
+	if file.AbsolutePath() != statPath {
+		// A rename of the file or of a folder above it, through this mount, ran beside the stat.
+		return file.hasLostName(operation)
 	}
 	found := "no file"
 	if err == nil {
@@ -311,6 +319,28 @@ func (file *FileINode) hasLostName(operation string) (bool, error) {
 		file.logInfo(logger.Fields{Operation: operation}))
 	file.nameLost.Store(true)
 	return true, nil
+}
+
+// stagingIsCacheable reports whether the staging copy may go to the staging cache at the last
+// close. The cache accepts a copy later by the size and mtime in the node's attributes, so those
+// have to be of the file the copy belongs to: a listing, or the stat after an upload, can have
+// brought the attributes of a file that replaced it. Caller holds fileHandleMutex.
+func (file *FileINode) stagingIsCacheable() bool {
+	if file.unlinked.Load() || file.nameLost.Load() {
+		return false
+	}
+	id := file.stagedFileID.Load()
+	return id == 0 || file.attrs().Inode == id
+}
+
+// removeOnce removes path without the retries of FaultTolerantHdfsAccessor: a retry after a
+// remove whose answer was lost would remove whatever another client put there since. The flush
+// retries itself, after checking again which file the path holds.
+func removeOnce(accessor HdfsAccessor, path string) error {
+	if faultTolerant, ok := accessor.(*FaultTolerantHdfsAccessor); ok {
+		return faultTolerant.Impl.Remove(path)
+	}
+	return accessor.Remove(path)
 }
 
 // fileIDOf returns the HopsFS file id of a reader or writer the accessor made, 0 when it has none.
@@ -344,21 +374,19 @@ func (file *FileINode) flushAttempt(operation string) error {
 		// Retry path or subsequent flush: delete the file and recreate.
 		// We cannot rely on the overwrite functionality of CreateFile API.
 		// For example if the file has permission set to 444 then we can not overwrite it.
-		if !file.removedForFlush {
-			lost, err := file.hasLostName(operation)
-			if lost {
-				return errNameLost
-			}
-			if err != nil {
-				return err
-			}
+		lost, err := file.hasLostName(operation)
+		if lost {
+			return errNameLost
+		}
+		if err != nil {
+			return err
 		}
 		file.removedForFlush = true
-		err := file.FileSystem.getDFSConnector().Remove(file.AbsolutePath())
-		if err != nil {
-			// may be this is a retry and the file has already been deleted
-			// log error and continue
+		err = removeOnce(file.FileSystem.getDFSConnector(), file.AbsolutePath())
+		if err != nil && err != syscall.ENOENT {
+			// The next attempt checks again which file the path holds before it removes.
 			logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+			return err
 		}
 
 		var createErr error
@@ -440,8 +468,12 @@ func (file *FileINode) flushAttempt(operation string) error {
 		upstreamInfo, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
 		if err != nil {
 			logger.Warn("Failed to stat file after upload, mtime may be stale", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+		} else if id := file.stagedFileID.Load(); id != 0 && upstreamInfo.Inode != id {
+			// Replaced since the upload: these are not the attributes of the staging copy.
+			file.nameLost.Store(true)
 		} else {
 			file.updateAttrs(func(attrs *Attrs) {
+				attrs.Inode = upstreamInfo.Inode
 				attrs.Mtime = upstreamInfo.Mtime
 				attrs.Size = upstreamInfo.Size
 			})
