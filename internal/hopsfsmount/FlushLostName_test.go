@@ -33,6 +33,8 @@ type fakeHopsFS struct {
 	afterRemove       func() // runs once, when a remove was carried out: its answer is then lost
 	afterUpload       func() // runs once, when an upload was completed
 	beforeCreate      func() // runs once, when a create arrives
+	beforeRemove      func() // runs once, when a remove arrives
+	rejectedRemove    func() // runs once, after a remove was refused with EBUSY and not carried out
 	afterRename       func() // runs once, when a rename was carried out and its answer not yet given
 	onStat            func(path string)
 }
@@ -156,8 +158,13 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 		return &fakeReader{id: id, content: f.content[id]}, nil
 	}).AnyTimes()
 	acc.EXPECT().Remove(gomock.Any()).DoAndReturn(func(path string) error {
+		once(&f.beforeRemove)()
 		if _, ok := f.ids[path]; !ok {
 			return syscall.ENOENT
+		}
+		if f.rejectedRemove != nil {
+			once(&f.rejectedRemove)()
+			return syscall.EBUSY
 		}
 		f.calls = append(f.calls, "REMOVE "+path)
 		f.drop(path)
@@ -507,5 +514,40 @@ func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
 	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "f", NewName: "g"}, f.root))
 	assert.NoError(t, <-flushed)
 	assert.Equal(t, "OLD BYTES", f.read("/g"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// Another client deletes the file between the flush's check and its remove.
+func TestFlushLeavesAFileDeletedThatAnotherClientDeletedBeforeItsRemove(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.beforeRemove = func() { f.drop("/f") }
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Empty(t, f.calls)
+	assert.Empty(t, f.ids)
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// The namenode refuses the flush's remove, as under a subtree lock, and another client deletes
+// the file before the retry: the path is absent, and not by the flush's remove.
+func TestFlushRetryAfterARefusedRemoveLeavesAFileDeletedThatAnotherClientDeleted(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.rejectedRemove = func() { f.drop("/f") }
+
+	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.Empty(t, f.calls)
+	assert.Empty(t, f.ids)
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+func TestFlushRetryAfterARefusedRemoveUploads(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.rejectedRemove = func() {}
+
+	assert.NoError(t, h.Flush(nil, nil))
+	assert.Equal(t, "OLD BYTES", f.read("/f"))
 	assert.NoError(t, h.Release(nil, nil))
 }

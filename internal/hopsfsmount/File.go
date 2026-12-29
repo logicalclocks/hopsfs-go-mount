@@ -68,8 +68,9 @@ type FileINode struct {
 	// client: the staging copy was not uploaded and is not cached. Every flush of changes checks
 	// again. Cleared when the last handle closes.
 	nameLost atomic.Bool
-	// A flush called Remove on the path and has not created the file again since, so the path
-	// being absent does not mean another client deleted it. Protected by dataMutex.
+	// A flush removed the path, or may have (the answer was lost), and has not created the file
+	// again since, so the path being absent does not mean another client deleted it. Protected
+	// by dataMutex.
 	removedForFlush bool
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
@@ -300,7 +301,7 @@ func (file *FileINode) hasLostName(operation string) (lost bool, absent bool, er
 		return false, false, nil
 	}
 	settled := time.Now().Add(renameSettleWait)
-	for {
+	for lastLook := false; ; {
 		statPath := file.AbsolutePath()
 		current, err := file.FileSystem.getDFSConnector().Stat(statPath)
 		if err != nil && err != syscall.ENOENT {
@@ -312,8 +313,15 @@ func (file *FileINode) hasLostName(operation string) (lost bool, absent bool, er
 		}
 		// A rename of the file, or of a folder above it, through this mount can have run beside
 		// the stat: HopsFS has the new name before the node does. Checked again while renames
-		// are under way, until settled.
-		if (file.FileSystem.awaitRenames(settled) || file.AbsolutePath() != statPath) && time.Now().Before(settled) {
+		// are under way, until settled, and once more after that when the node has moved.
+		renaming := file.FileSystem.awaitRenames(settled)
+		moved := file.AbsolutePath() != statPath
+		if time.Now().Before(settled) {
+			if renaming || moved {
+				continue
+			}
+		} else if moved && !lastLook {
+			lastLook = true
 			continue
 		}
 		found := "no file"
@@ -376,9 +384,17 @@ func (file *FileINode) flushAttempt(operation string) error {
 			return err
 		}
 		if !absent {
-			file.removedForFlush = true
 			err = removeOnce(file.FileSystem.getDFSConnector(), file.AbsolutePath())
-			if err != nil && err != syscall.ENOENT {
+			if err == syscall.ENOENT {
+				logger.Warn("The file was deleted by another client during flush. Its changes are not uploaded", file.logInfo(logger.Fields{Operation: operation}))
+				file.nameLost.Store(true)
+				return errNameLost
+			}
+			// The path is the flush's to create again once its remove was carried out, or may
+			// have been: an answer lost with its connection does not tell. A refusal by the
+			// namenode leaves the file, and whoever removes it after that is another client.
+			file.removedForFlush = err == nil || (!isNonRetriableError(err) && needsReconnect(err))
+			if err != nil {
 				// The next attempt checks again which file the path holds before it removes.
 				logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 				return err
