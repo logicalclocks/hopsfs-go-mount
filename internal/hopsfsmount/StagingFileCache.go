@@ -579,6 +579,7 @@ func (c *StagingFileCache) GetOrLoad(file *FileINode, operation string, checkRea
 			}
 		}
 		if cachedFile, ok := c.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
+			file.stagedFileID.Store(upstreamInfo.Inode)
 			return cachedFile, nil
 		}
 	} else {

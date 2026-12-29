@@ -36,6 +36,11 @@ func (w *hdfsWriterImpl) Seek(pos int64) error {
 	return syscall.ENOSYS
 }
 
+// FileId returns the HopsFS file id of the file being written, 0 when the namenode sent none.
+func (w *hdfsWriterImpl) FileId() uint64 {
+	return w.BackendWriter.FileId()
+}
+
 // Writes chunk of data
 func (w *hdfsWriterImpl) Write(buffer []byte) (int, error) {
 	written, err := w.BackendWriter.Write(buffer)

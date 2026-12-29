@@ -5,12 +5,14 @@
 package hopsfsmount
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +56,21 @@ type FileINode struct {
 	isDirty          bool          // tracks if file has unflushed writes (protected by dataMutex)
 	pendingDFSWriter HdfsWriter    // Writer from initial create, reused on first flush to avoid redundant Remove+Recreate
 	trackedNode
+
+	// HopsFS file id of the file the staging copy belongs to, 0 when unknown. Kept apart from the
+	// cached Attrs.Inode, which a lookup or listing overwrites with whatever file has the name now.
+	stagedFileID atomic.Uint64
+	// The name was deleted, or given to another file by a rename, through this mount while a
+	// handle was open (HABLE-465). The staging copy stays usable through the open handles and is
+	// never uploaded or cached, as on a local filesystem. Cleared when the last handle closes.
+	unlinked atomic.Bool
+	// A flush found the path gone or naming another HopsFS file, changed by another client. The
+	// staging copy is not uploaded or cached and a flush of changes fails with ESTALE. Cleared
+	// when the last handle closes.
+	nameLost atomic.Bool
+	// A flush removed the path and has not created it again yet, so a retry that finds the path
+	// absent, or holding a file whose create answer was lost, goes on. Protected by dataMutex.
+	removedForFlush bool
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
 	readAccessCheckedAt   time.Time // when it passed (protected by fileMutex)
@@ -171,7 +188,7 @@ func (file *FileINode) closeStaging() {
 	if file.fileProxy != nil { // if not already closed
 		cached := false
 		// If caching is enabled and this is a LocalRWFileProxy, add to cache
-		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil {
+		if lrwfp, ok := file.fileProxy.(*LocalRWFileProxy); ok && StagingCache != nil && !file.unlinked.Load() && !file.nameLost.Load() {
 			stat, statErr := lrwfp.localFile.Stat()
 			localPath := lrwfp.localFile.Name()
 			if statErr == nil && localPath != "" {
@@ -187,6 +204,10 @@ func (file *FileINode) closeStaging() {
 			}
 		}
 		file.fileProxy = nil
+		file.stagedFileID.Store(0)
+		file.unlinked.Store(false)
+		file.nameLost.Store(false)
+		file.removedForFlush = false
 		// Note: Don't reset isDirty here - it's protected by dataMutex, not fileHandleMutex
 		// isDirty should only be cleared by successful flush (which holds dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
@@ -202,6 +223,13 @@ func (file *FileINode) markDirty() {
 // Flushes file to DFS if dirty
 // Lock order: dataMutex (3) held by caller → fileHandleMutex (1) via flushAttempt
 func (file *FileINode) flushToDFS(operation string) error {
+	if file.unlinked.Load() {
+		file.isDirty = false
+		return nil
+	}
+	if file.nameLost.Load() && file.isDirty {
+		return syscall.ESTALE
+	}
 	// Check dirty flag (already protected by dataMutex held by caller)
 	if !file.isDirty {
 		// If there's a pending writer from file creation (e.g. touch or empty file),
@@ -211,6 +239,9 @@ func (file *FileINode) flushToDFS(operation string) error {
 			err := file.pendingDFSWriter.Close()
 			file.pendingDFSWriter = nil
 			if err != nil {
+				if lost, _ := file.hasLostName(operation); lost {
+					return nil
+				}
 				logger.Error("Failed to close pending DFS writer during flush", file.logInfo(logger.Fields{Operation: operation, Error: err}))
 				return err
 			}
@@ -227,6 +258,13 @@ func (file *FileINode) flushToDFS(operation string) error {
 		logger.Debug("Flush Attempt", file.logInfo(logger.Fields{Operation: operation}))
 		err := file.flushAttempt(operation)
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
+		if err == errNameLost {
+			if file.unlinked.Load() {
+				file.isDirty = false
+				return nil
+			}
+			return syscall.ESTALE
+		}
 		if err == io.EOF || IsSuccessOrNonRetriableError(err) || !op.ShouldRetry("Flush() %s", err) {
 			if err == nil {
 				// Clear dirty flag on success (protected by dataMutex)
@@ -242,6 +280,45 @@ func (file *FileINode) flushToDFS(operation string) error {
 		}
 		logger.Warn("Failed to copy file to DFS", file.logInfo(logger.Fields{Operation: operation}))
 	}
+}
+
+// errNameLost is flushAttempt's answer when the path no longer names the file the staging copy
+// belongs to: nothing was uploaded. flushToDFS turns it into success when this mount deleted or
+// replaced the file, and into ESTALE when another client did.
+var errNameLost = errors.New("the path no longer names the open file")
+
+// hasLostName reports whether the path is gone, or names another HopsFS file than the one the
+// staging copy belongs to, and records that. With no known file id it reports false. A stat that
+// fails for another reason than a missing path is returned and nothing is recorded.
+// Caller holds dataMutex.
+func (file *FileINode) hasLostName(operation string) (bool, error) {
+	id := file.stagedFileID.Load()
+	if id == 0 {
+		return false, nil
+	}
+	current, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
+	if err != nil && err != syscall.ENOENT {
+		return false, err
+	}
+	if err == nil && current.Inode == id {
+		return false, nil
+	}
+	found := "no file"
+	if err == nil {
+		found = fmt.Sprintf("file id %d", current.Inode)
+	}
+	logger.Warn(fmt.Sprintf("The path no longer names the open file (file id %d, found %s). Its changes are not uploaded", id, found),
+		file.logInfo(logger.Fields{Operation: operation}))
+	file.nameLost.Store(true)
+	return true, nil
+}
+
+// fileIDOf returns the HopsFS file id of a reader or writer the accessor made, 0 when it has none.
+func fileIDOf(readerOrWriter any) uint64 {
+	if identified, ok := readerOrWriter.(interface{ FileId() uint64 }); ok {
+		return identified.FileId()
+	}
+	return 0
 }
 
 // Single flush attempt to DFS
@@ -267,6 +344,16 @@ func (file *FileINode) flushAttempt(operation string) error {
 		// Retry path or subsequent flush: delete the file and recreate.
 		// We cannot rely on the overwrite functionality of CreateFile API.
 		// For example if the file has permission set to 444 then we can not overwrite it.
+		if !file.removedForFlush {
+			lost, err := file.hasLostName(operation)
+			if lost {
+				return errNameLost
+			}
+			if err != nil {
+				return err
+			}
+		}
+		file.removedForFlush = true
 		err := file.FileSystem.getDFSConnector().Remove(file.AbsolutePath())
 		if err != nil {
 			// may be this is a retry and the file has already been deleted
@@ -281,6 +368,8 @@ func (file *FileINode) flushAttempt(operation string) error {
 			logger.Error("Error creating file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: createErr}))
 			return createErr
 		}
+		file.stagedFileID.Store(fileIDOf(w))
+		file.removedForFlush = false
 	}
 
 	//open the file for reading and upload to DFS
@@ -308,6 +397,9 @@ func (file *FileINode) flushAttempt(operation string) error {
 				if closeErr != nil {
 					logger.Error("Failed to write to DFS. Close failed", file.logInfo(logger.Fields{Operation: operation, Error: closeErr}))
 				}
+				if lost, _ := file.hasLostName(operation); lost {
+					return errNameLost
+				}
 				return err
 			}
 
@@ -329,6 +421,9 @@ func (file *FileINode) flushAttempt(operation string) error {
 	err = w.Close()
 	if err != nil {
 		logger.Error("Failed to close file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+		if lost, _ := file.hasLostName(operation); lost {
+			return errNameLost
+		}
 		return err
 	}
 
@@ -472,6 +567,7 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 		// Save the writer for reuse during first flush, avoiding the redundant
 		// Close+Remove+Recreate cycle. The writer will be used in flushAttempt().
 		file.pendingDFSWriter = w
+		file.stagedFileID.Store(fileIDOf(w))
 		logger.Info("Created file in DFS with group (writer kept open)", file.logInfo(logger.Fields{Operation: operation, Group: cached.DFSGroupName}))
 	} else {
 		// Request to write to existing file - stat to verify it exists and get metadata.
@@ -488,6 +584,7 @@ func (file *FileINode) createStagingFile(operation string, existsInDFS bool) (*o
 		if StagingCache != nil {
 			if localFile, ok := StagingCache.Get(absPath, int64(upstreamInfo.Size), upstreamInfo.Mtime); ok {
 				logger.Debug("Using cached staging file", file.logInfo(logger.Fields{Operation: operation}))
+				file.stagedFileID.Store(upstreamInfo.Inode)
 				return localFile, nil
 			}
 		}
@@ -531,6 +628,7 @@ func (file *FileINode) downloadToStaging(stagingFile *os.File, operation string)
 		return err
 	}
 	defer reader.Close()
+	file.stagedFileID.Store(fileIDOf(reader))
 
 	nc, err := io.Copy(stagingFile, reader)
 	if err != nil {
@@ -556,6 +654,11 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 	operation := Create
 	if existsInDFS {
 		operation = Open
+	}
+	if file.fileProxy == nil {
+		// A first handle takes whatever the path names now, also on a node that was deleted
+		// with no handle open and that the kernel still held.
+		file.unlinked.Store(false)
 	}
 
 	if operation == Create {
