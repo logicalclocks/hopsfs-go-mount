@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"bazil.org/fuse"
 	"github.com/colinmarc/hdfs/v2"
@@ -25,6 +27,7 @@ type fakeHopsFS struct {
 	nextID     uint64
 	ids        map[string]uint64 // path -> file id
 	content    map[uint64]string // file id -> bytes of a live file
+	dirs       map[string]bool   // folders
 	calls      []string
 	failCreate int  // creates still to fail with EIO
 	noIDs      bool // readers and writers know no file id, as with a namenode that sends none
@@ -116,7 +119,7 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 	})
 	StagingCache = cache
 
-	f := &fakeHopsFS{t: t, nextID: 100, ids: map[string]uint64{}, content: map[uint64]string{}}
+	f := &fakeHopsFS{t: t, nextID: 100, ids: map[string]uint64{}, content: map[uint64]string{}, dirs: map[string]bool{}}
 	ctrl := gomock.NewController(t)
 	clock := &MockClock{}
 	acc := NewMockHdfsAccessor(ctrl)
@@ -126,6 +129,9 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 	acc.EXPECT().Stat(gomock.Any()).DoAndReturn(func(path string) (Attrs, error) {
 		if f.onStat != nil {
 			f.onStat(path)
+		}
+		if f.dirs[path] {
+			return Attrs{Name: path, Mode: os.ModeDir | os.FileMode(0755)}, nil
 		}
 		id, ok := f.ids[path]
 		if !ok {
@@ -176,10 +182,21 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 	}).AnyTimes()
 	acc.EXPECT().Rename2(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(from, to string, _ hdfs.RenameOptions) error {
 		f.calls = append(f.calls, "RENAME "+from+" "+to)
-		id := f.ids[from]
-		f.drop(to)
-		delete(f.ids, from)
-		f.ids[to] = id
+		if f.dirs[from] {
+			delete(f.dirs, from)
+			f.dirs[to] = true
+			for path, id := range f.ids {
+				if below, ok := strings.CutPrefix(path, from+"/"); ok {
+					delete(f.ids, path)
+					f.ids[to+"/"+below] = id
+				}
+			}
+		} else {
+			id := f.ids[from]
+			f.drop(to)
+			delete(f.ids, from)
+			f.ids[to] = id
+		}
 		once(&f.afterRename)()
 		return nil
 	}).AnyTimes()
@@ -494,26 +511,46 @@ func TestFlushLeavesAFileAnotherClientMadeAfterItsRemove(t *testing.T) {
 	assert.NoError(t, h.Release(nil, nil))
 }
 
-// HopsFS has renamed the file and the mount has not moved its node yet: a flush that stats the
-// old path then must not take the file for deleted.
+// HopsFS has renamed the file and the mount has not moved its node yet: a flush that arrives then
+// waits for the node, and never looks at the old path.
 func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
 	f := newFakeHopsFS(t)
 	h := f.savedThenChanged("f")
 	flushed := make(chan error, 1)
-	statted := make(chan struct{})
-	f.onStat = func(path string) {
-		if path == "/f" {
-			close(statted)
-		}
-	}
+	var statted []string
+	f.onStat = func(path string) { statted = append(statted, path) }
 	f.afterRename = func() {
 		go func() { flushed <- h.Flush(nil, nil) }()
-		<-statted
+		time.Sleep(50 * time.Millisecond) // lets the flush reach the path lock the rename holds
 	}
 
 	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "f", NewName: "g"}, f.root))
 	assert.NoError(t, <-flushed)
+	assert.NotContains(t, statted, "/f")
 	assert.Equal(t, "OLD BYTES", f.read("/g"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// Accepted: a rename of a folder above the file does not hold the file's path lock. A flush
+// between that rename's HopsFS call and the move of the folder's node finds the old path gone
+// and refuses the upload.
+func TestFlushBesideARenameOfItsFolderThroughTheMountFailsWithESTALE(t *testing.T) {
+	f := newFakeHopsFS(t)
+	f.dirs["/d"] = true
+	node, err := f.root.Lookup(nil, "d")
+	require.NoError(t, err)
+	_, handle, err := node.(*DirINode).Create(nil, &fuse.CreateRequest{Name: "f", Flags: fuse.OpenReadWrite | fuse.OpenCreate, Mode: os.FileMode(0644)}, &fuse.CreateResponse{})
+	require.NoError(t, err)
+	h := handle.(*FileHandle)
+	f.write(h, "old")
+	require.NoError(t, h.Flush(nil, nil))
+	f.write(h, "OLD BYTES")
+	var flushErr error
+	f.afterRename = func() { flushErr = h.Flush(nil, nil) }
+
+	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "d", NewName: "e"}, f.root))
+	assert.Equal(t, syscall.ESTALE, flushErr)
+	assert.Equal(t, "old", f.read("/e/f"))
 	assert.NoError(t, h.Release(nil, nil))
 }
 
