@@ -58,6 +58,7 @@ var StagingCacheStatsReportingInterval time.Duration = 0
 var NameNodeDialTimeout time.Duration = 30 * time.Second
 var NameNodeTCPUserTimeout time.Duration = 30 * time.Second
 var MaxReadaheadBytes int = 64 * 1024
+var MaxPacketsInFlight int = 20
 
 var MaxUnreferencedNodes int = 400000
 var EvictNodesMemoryPercent int = 60
@@ -86,6 +87,7 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 	flag.IntVar(&ExtraConnectors, "numExtraConnections", 20, "Connections added on demand, on top of numConnections, while every connection is busy; a request under a subtree operation keeps its connection busy for as long as the operation runs. An added connection stays open until the mount exits. 0 disables")
 	flag.DurationVar(&NameNodeDialTimeout, "namenodeDialTimeout", 30*time.Second, "Time limit for establishing a connection to the namenode, including the TLS handshake. Negative disables the limit")
 	flag.DurationVar(&NameNodeTCPUserTimeout, "namenodeTcpUserTimeout", 30*time.Second, "TCP_USER_TIMEOUT for namenode connections: how long sent data may stay unacknowledged before the connection is declared dead. Negative disables it")
+	flag.IntVar(&MaxPacketsInFlight, "maxPacketsInFlight", 20, "Packets of 64 KB a file being written sends to the datanode before it waits for an ack. A file is written at no more than this many packets for each round trip to the datanode, so a higher value is faster when the datanode is far away, and leaves less of a shared line to other traffic")
 	flag.StringVar(&ForceOverrideUsername, "hopsFSUserName", "", "HopsFS username")
 	flag.StringVar(&ForceOverrideGroupname, "hopsFSGroupName", "", "HopsFS groupname")
 	flag.BoolVar(&UseGroupFromHopsFsDatasetPath, "getGroupFromHopsFSDatasetPath", false, "Get the group from hopsfs dataset path. This will work if a hopsworks project is mounted")
@@ -148,6 +150,10 @@ func ParseArgsAndInitLogger(retryPolicy *RetryPolicy) {
 
 	if ExtraConnectors < 0 {
 		log.Fatalf("Invalid config. numExtraConnections can not be negative")
+	}
+
+	if MaxPacketsInFlight < 1 {
+		log.Fatalf("Invalid config. maxPacketsInFlight must be at least 1")
 	}
 
 	if err := validateMaxReadaheadBytes(MaxReadaheadBytes); err != nil {

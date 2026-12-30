@@ -122,6 +122,7 @@ func (dfs *HdfsAccessorImpl) connectToNameNodeImpl() (*hdfs.Client, error) {
 		User:      hadoopUserName,
 		NamenodeDialTimeout:    NameNodeDialTimeout,
 		NamenodeTCPUserTimeout: NameNodeTCPUserTimeout,
+		MaxPacketsInFlight:     MaxPacketsInFlight,
 	}
 
 	if dfs.TLSConfig.TLS {
