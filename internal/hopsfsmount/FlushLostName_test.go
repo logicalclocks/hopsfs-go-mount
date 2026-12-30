@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"strings"
 	"syscall"
 	"testing"
@@ -140,9 +141,12 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 		return Attrs{Name: path, Mode: os.FileMode(0644), Inode: id, Size: uint64(len(f.content[id]))}, nil
 	}).AnyTimes()
 	acc.EXPECT().CreateFileWithGroup(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(path string, _ os.FileMode, overwrite bool, _ string) (HdfsWriter, error) {
+		func(name string, _ os.FileMode, overwrite bool, _ string) (HdfsWriter, error) {
 			once(&f.beforeCreate)()
-			if _, exists := f.ids[path]; exists && !overwrite {
+			if parent := path.Dir(name); parent != "/" && !f.dirs[parent] {
+				return nil, syscall.ENOENT
+			}
+			if _, exists := f.ids[name]; exists && !overwrite {
 				return nil, syscall.EEXIST
 			}
 			if f.failCreate > 0 {
@@ -150,8 +154,8 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 				once(&f.afterFailedCreate)()
 				return nil, syscall.EIO
 			}
-			f.calls = append(f.calls, "CREATE "+path)
-			return &fakeWriter{fs: f, id: f.put(path, ""), path: path}, nil
+			f.calls = append(f.calls, "CREATE "+name)
+			return &fakeWriter{fs: f, id: f.put(name, ""), path: name}, nil
 		}).AnyTimes()
 	acc.EXPECT().OpenRead(gomock.Any()).DoAndReturn(func(path string) (ReadSeekCloser, error) {
 		id, ok := f.ids[path]
@@ -303,15 +307,14 @@ func TestFlushOfAFileReplacedByAnotherClientFailsWithESTALE(t *testing.T) {
 	assert.False(t, h.File.isDirty, "the refused changes end with the last handle")
 }
 
-func TestFlushOfAFileDeletedByAnotherClientFailsWithESTALE(t *testing.T) {
+func TestFlushOfAFileDeletedByAnotherClientMakesItAgain(t *testing.T) {
 	f := newFakeHopsFS(t)
 	h := f.savedThenChanged("f")
 	f.drop("/f")
 
-	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
+	assert.NoError(t, h.Flush(nil, nil))
+	assert.Equal(t, "OLD BYTES", f.read("/f"))
 	assert.NoError(t, h.Release(nil, nil))
-	assert.Empty(t, f.calls)
-	assert.Empty(t, f.ids)
 }
 
 // Every flush makes a new file, so the id to compare with is the one of the last upload.
@@ -421,16 +424,16 @@ func TestFlushRetryAfterALostRemoveAnswerUploads(t *testing.T) {
 }
 
 // A new file that no write followed: its close completes it on HopsFS.
-func TestFlushOfAnEmptyNewFileDeletedByAnotherClientFailsWithESTALE(t *testing.T) {
+func TestFlushOfAnEmptyNewFileReplacedByAnotherClientFailsWithESTALE(t *testing.T) {
 	f := newFakeHopsFS(t)
 	h := f.create("f")
-	f.drop("/f")
+	f.put("/f", "new")
 	f.calls = nil
 
 	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
 	assert.NoError(t, h.Release(nil, nil))
 	assert.Empty(t, f.calls)
-	assert.Empty(t, f.ids)
+	assert.Equal(t, "new", f.read("/f"))
 }
 
 // Without a file id there is nothing to compare, and the flush uploads as it did before.
@@ -485,20 +488,6 @@ func TestCachedStagingCopyIsNotTakenForAFileWithAnotherId(t *testing.T) {
 	assert.NoError(t, reopened.(*FileHandle).Release(nil, nil))
 }
 
-// The create of a first attempt failed, and another client makes the file after the retry has
-// found the path absent: the retry has nothing to remove.
-func TestFlushRetryRemovesNothingFromAPathItFoundAbsent(t *testing.T) {
-	f := newFakeHopsFS(t)
-	h := f.savedThenChanged("f")
-	f.failCreate = 1
-	f.afterFailedCreate = func() { f.beforeCreate = func() { f.put("/f", "new") } }
-
-	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
-	assert.Equal(t, []string{"REMOVE /f"}, f.calls)
-	assert.Equal(t, "new", f.read("/f"))
-	assert.NoError(t, h.Release(nil, nil))
-}
-
 // Another client makes the file between the flush's remove and its create.
 func TestFlushLeavesAFileAnotherClientMadeAfterItsRemove(t *testing.T) {
 	f := newFakeHopsFS(t)
@@ -532,9 +521,9 @@ func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
 }
 
 // Accepted: a rename of a folder above the file does not hold the file's path lock. A flush
-// between that rename's HopsFS call and the move of the folder's node finds the old path gone
-// and refuses the upload.
-func TestFlushBesideARenameOfItsFolderThroughTheMountFailsWithESTALE(t *testing.T) {
+// between that rename's HopsFS call and the move of the folder's node finds no file under the
+// old path and fails to create one there.
+func TestFlushBesideARenameOfItsFolderThroughTheMountFails(t *testing.T) {
 	f := newFakeHopsFS(t)
 	f.dirs["/d"] = true
 	node, err := f.root.Lookup(nil, "d")
@@ -549,33 +538,8 @@ func TestFlushBesideARenameOfItsFolderThroughTheMountFailsWithESTALE(t *testing.
 	f.afterRename = func() { flushErr = h.Flush(nil, nil) }
 
 	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "d", NewName: "e"}, f.root))
-	assert.Equal(t, syscall.ESTALE, flushErr)
+	assert.Equal(t, syscall.ENOENT, flushErr)
 	assert.Equal(t, "old", f.read("/e/f"))
-	assert.NoError(t, h.Release(nil, nil))
-}
-
-// Another client deletes the file between the flush's check and its remove.
-func TestFlushLeavesAFileDeletedThatAnotherClientDeletedBeforeItsRemove(t *testing.T) {
-	f := newFakeHopsFS(t)
-	h := f.savedThenChanged("f")
-	f.beforeRemove = func() { f.drop("/f") }
-
-	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
-	assert.Empty(t, f.calls)
-	assert.Empty(t, f.ids)
-	assert.NoError(t, h.Release(nil, nil))
-}
-
-// The namenode refuses the flush's remove, as under a subtree lock, and another client deletes
-// the file before the retry: the path is absent, and not by the flush's remove.
-func TestFlushRetryAfterARefusedRemoveLeavesAFileDeletedThatAnotherClientDeleted(t *testing.T) {
-	f := newFakeHopsFS(t)
-	h := f.savedThenChanged("f")
-	f.rejectedRemove = func() { f.drop("/f") }
-
-	assert.Equal(t, syscall.ESTALE, h.Flush(nil, nil))
-	assert.Empty(t, f.calls)
-	assert.Empty(t, f.ids)
 	assert.NoError(t, h.Release(nil, nil))
 }
 

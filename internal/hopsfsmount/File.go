@@ -68,14 +68,10 @@ type FileINode struct {
 	// handle was open (HABLE-465). The staging copy stays usable through the open handles and is
 	// never uploaded or cached, as on a local filesystem. Cleared when the last handle closes.
 	unlinked atomic.Bool
-	// The last check found the path gone or naming another HopsFS file, changed by another
-	// client: the staging copy was not uploaded and is not cached. Every flush of changes checks
-	// again. Cleared when the last handle closes.
+	// The last check found the path naming another HopsFS file, put there by another client: the
+	// staging copy was not uploaded and is not cached. Every flush of changes checks again.
+	// Cleared when the last handle closes.
 	nameLost atomic.Bool
-	// A flush removed the path, or may have (the answer was lost), and has not created the file
-	// again since, so the path being absent does not mean another client deleted it. Protected
-	// by dataMutex.
-	removedForFlush bool
 	// Held by a rename of this file through the mount from its HopsFS call until the node has
 	// its new name, and by a flush while it checks, removes and creates the path, so that a flush
 	// never uses a path HopsFS no longer has for the file. Never held during an upload. A rename
@@ -222,7 +218,6 @@ func (file *FileINode) closeStaging() {
 		file.stagedFileID.Store(0)
 		file.unlinked.Store(false)
 		file.nameLost.Store(false)
-		file.removedForFlush = false
 		// Note: isDirty is otherwise only cleared by a successful flush (which holds dataMutex)
 		logger.Info("Staging file is closed", file.logInfo(logger.Fields{Operation: Close}))
 	}
@@ -295,40 +290,32 @@ func (file *FileINode) flushToDFS(operation string) error {
 
 // errNameLost is flushAttempt's answer when the path no longer names the file the staging copy
 // belongs to: the upload was not started, or was given up. flushToDFS turns it into success when
-// this mount deleted or replaced the file, and into ESTALE when another client did.
+// this mount deleted or replaced the file, and into ESTALE when another client replaced it.
 var errNameLost = errors.New("the path no longer names the open file")
 
-// hasLostNameLocked reports whether the path is gone, or names another HopsFS file than the one
-// the staging copy belongs to, and records the answer in nameLost. A path that is absent after
-// the flush's own remove is not lost, and absent then tells the flush that nothing is left to
-// remove; a file found there is lost, whoever made it. With no known file id it reports false.
+// hasLostNameLocked reports whether the path names another HopsFS file than the one the staging
+// copy belongs to, and records the answer in nameLost. A path that names no file is not lost:
+// the flush makes the file again, whoever removed it. With no known file id it reports false.
 // A stat that fails for another reason than a missing path is returned and nothing is recorded.
-//
-// A rename of a folder above the file through this mount is not excluded: HopsFS has the new
-// path before the folder's node does, and a check in between reports the name lost.
 // Caller holds dataMutex and pathMutex.
-func (file *FileINode) hasLostNameLocked(operation string) (lost bool, absent bool, err error) {
+func (file *FileINode) hasLostNameLocked(operation string) (bool, error) {
 	id := file.stagedFileID.Load()
 	if id == 0 {
-		return false, false, nil
+		return false, nil
 	}
 	current, err := file.FileSystem.getDFSConnector().Stat(file.AbsolutePath())
 	if err != nil && err != syscall.ENOENT {
-		return false, false, err
+		return false, err
 	}
 	// An id of 0 is a namenode that sent none: nothing to compare with.
-	if (err == nil && (current.Inode == id || current.Inode == 0)) || (err != nil && file.removedForFlush) {
+	if err != nil || current.Inode == id || current.Inode == 0 {
 		file.nameLost.Store(false)
-		return false, err != nil, nil
+		return false, nil
 	}
-	found := "no file"
-	if err == nil {
-		found = fmt.Sprintf("file id %d", current.Inode)
-	}
-	logger.Warn(fmt.Sprintf("The path no longer names the open file (file id %d, found %s). Its changes are not uploaded", id, found),
+	logger.Warn(fmt.Sprintf("The path names another file (file id %d) than the open one (file id %d). Its changes are not uploaded", current.Inode, id),
 		file.logInfo(logger.Fields{Operation: operation}))
 	file.nameLost.Store(true)
-	return true, false, nil
+	return true, nil
 }
 
 // hasLostName is hasLostNameLocked for a caller that holds dataMutex only. A failed stat counts
@@ -336,47 +323,40 @@ func (file *FileINode) hasLostNameLocked(operation string) (lost bool, absent bo
 func (file *FileINode) hasLostName(operation string) bool {
 	file.pathMutex.Lock()
 	defer file.pathMutex.Unlock()
-	lost, _, _ := file.hasLostNameLocked(operation)
+	lost, _ := file.hasLostNameLocked(operation)
 	return lost
 }
 
 // recreateForFlush removes the file and creates it again, empty, for the flush to upload into.
-// It returns errNameLost, with nothing removed, when the path no longer names the file the
-// staging copy belongs to. Caller holds dataMutex.
+// It returns errNameLost, with nothing removed, when the path names another file than the one
+// the staging copy belongs to. Caller holds dataMutex.
+//
+// A rename of a folder above the file through this mount is not excluded: HopsFS has the new
+// path before the folder's node does, and a flush in between fails to create under the old one.
 func (file *FileINode) recreateForFlush(operation string) (HdfsWriter, error) {
 	file.pathMutex.Lock()
 	defer file.pathMutex.Unlock()
 
-	lost, absent, err := file.hasLostNameLocked(operation)
+	lost, err := file.hasLostNameLocked(operation)
 	if lost {
 		return nil, errNameLost
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !absent {
-		err = removeOnce(file.FileSystem.getDFSConnector(), file.AbsolutePath())
-		if err == syscall.ENOENT {
-			logger.Warn("The file was deleted by another client during flush. Its changes are not uploaded", file.logInfo(logger.Fields{Operation: operation}))
-			file.nameLost.Store(true)
-			return nil, errNameLost
-		}
-		// The path is the flush's to create again once its remove was carried out, or may
-		// have been: an answer lost with its connection does not tell. A refusal by the
-		// namenode leaves the file, and whoever removes it after that is another client.
-		file.removedForFlush = err == nil || (!isNonRetriableError(err) && needsReconnect(err))
-		if err != nil {
-			// The next attempt checks again which file the path holds before it removes.
-			logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
-			return nil, err
-		}
+	// Not found: an earlier attempt of this flush removed the file, or another client did.
+	err = removeOnce(file.FileSystem.getDFSConnector(), file.AbsolutePath())
+	if err != nil && err != syscall.ENOENT {
+		// The next attempt checks again which file the path holds before it removes.
+		logger.Warn("Unable to delete the file during flush.", file.logInfo(logger.Fields{Operation: operation, Error: err}))
+		return nil, err
 	}
 
 	cached := file.attrs()
 	// Without overwrite: a file that appeared since the remove is another client's.
 	w, err := file.FileSystem.getDFSConnector().CreateFileWithGroup(file.AbsolutePath(), cached.Mode, false, cached.DFSGroupName)
 	if err == syscall.EEXIST {
-		if lost, _, _ := file.hasLostNameLocked(operation); lost {
+		if lost, _ := file.hasLostNameLocked(operation); lost {
 			return nil, errNameLost
 		}
 	}
@@ -385,7 +365,6 @@ func (file *FileINode) recreateForFlush(operation string) (HdfsWriter, error) {
 		return nil, err
 	}
 	file.stagedFileID.Store(fileIDOf(w))
-	file.removedForFlush = false
 	return w, nil
 }
 

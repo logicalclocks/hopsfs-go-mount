@@ -155,14 +155,14 @@ func TestCloseOfAFileSavedByAnotherClientFailsAndLeavesThatSave(t *testing.T) {
 	})
 }
 
-func TestCloseOfAFileDeletedByAnotherClientFailsAndLeavesItDeleted(t *testing.T) {
+func TestCloseOfAFileDeletedByAnotherClientMakesItAgain(t *testing.T) {
 	withLostNameEnv(t, func(e *lostNameEnv) {
 		f := e.openChanged("f", true)
 		defer f.Close()
 		require.NoError(t, e.other.MetadataClient.Remove(e.remote("f")))
 
-		assert.ErrorIs(t, f.Close(), syscall.ESTALE)
-		e.absentOnHopsFS("f")
+		assert.NoError(t, f.Close())
+		assert.Equal(t, "OLD BYTES", e.onHopsFS("f"))
 	})
 }
 
