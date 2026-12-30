@@ -466,17 +466,16 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 	srcInode := srcParent.getChildInode(operationName, oldName)
 	dstInode := dstDir.getChildInode(operationName, newName)
 
-	if renamed, ok := srcInode.(*FileINode); ok {
-		renamed.pathMutex.Lock()
-		defer renamed.pathMutex.Unlock()
-	}
+	renamed, _ := srcInode.(*FileINode)
+	replaced, _ := dstInode.(*FileINode)
+	defer lockPaths(renamed, replaced)()
 	if err := srcParent.FileSystem.getDFSConnector().Rename2(oldPath, newPath, options); err != nil {
 		logger.Error("Rename failed at the backend", logger.Fields{Operation: operationName, From: oldPath, To: newPath, Error: err})
 		return err
 	}
 	srcParent.entriesChanged.Store(true)
 	dstDir.entriesChanged.Store(true)
-	if replaced, ok := dstInode.(*FileINode); ok && dstInode != srcInode {
+	if replaced != nil && replaced != renamed {
 		replaced.unlinked.Store(true)
 	}
 

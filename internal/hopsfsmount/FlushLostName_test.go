@@ -133,18 +133,18 @@ func newFakeHopsFSWith(t *testing.T, cache *StagingFileCache, retrying bool) *fa
 	acc.EXPECT().TryReserve().Return(true).AnyTimes()
 	acc.EXPECT().Close().Return(nil).AnyTimes()
 	acc.EXPECT().CheckAccess(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
-	acc.EXPECT().Stat(gomock.Any()).DoAndReturn(func(path string) (Attrs, error) {
+	acc.EXPECT().Stat(gomock.Any()).DoAndReturn(func(name string) (Attrs, error) {
 		if f.onStat != nil {
-			f.onStat(path)
+			f.onStat(name)
 		}
-		if f.dirs[path] {
-			return Attrs{Name: path, Mode: os.ModeDir | os.FileMode(0755)}, nil
+		if f.dirs[name] {
+			return Attrs{Name: path.Base(name), Mode: os.ModeDir | os.FileMode(0755)}, nil
 		}
-		id, ok := f.ids[path]
+		id, ok := f.ids[name]
 		if !ok {
 			return Attrs{}, syscall.ENOENT
 		}
-		return Attrs{Name: path, Mode: os.FileMode(0644), Inode: id, Size: uint64(len(f.content[id]))}, nil
+		return Attrs{Name: path.Base(name), Mode: os.FileMode(0644), Inode: id, Size: uint64(len(f.content[id]))}, nil
 	}).AnyTimes()
 	acc.EXPECT().CreateFileWithGroup(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 		func(name string, _ os.FileMode, overwrite bool, _ string) (HdfsWriter, error) {
@@ -281,6 +281,9 @@ func TestFlushOfAFileReplacedThroughTheMountUploadsNothing(t *testing.T) {
 	f.write(b, "new")
 	require.NoError(t, b.Flush(nil, nil))
 	require.NoError(t, b.Release(nil, nil))
+	f.afterRename = func() {
+		assert.False(t, a.File.pathMutex.TryLock(), "the rename holds the path lock of the file it replaces")
+	}
 	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "f.tmp", NewName: "f"}, f.root))
 	f.calls = nil
 
@@ -546,18 +549,40 @@ func TestFlushOfAFileDeletedThroughTheMountDuringItsUploadLeavesItDeleted(t *tes
 	assert.NoError(t, h.Release(nil, nil))
 }
 
-// Accepted: a rename of a folder above the file does not hold the file's path lock.
-func TestFlushBesideARenameOfItsFolderThroughTheMountFails(t *testing.T) {
-	f := newFakeHopsFS(t)
+// savedThenChangedIn is savedThenChanged for a file f in a new folder /d.
+func (f *fakeHopsFS) savedThenChangedIn() *FileHandle {
 	f.dirs["/d"] = true
 	node, err := f.root.Lookup(nil, "d")
-	require.NoError(t, err)
+	require.NoError(f.t, err)
 	_, handle, err := node.(*DirINode).Create(nil, &fuse.CreateRequest{Name: "f", Flags: fuse.OpenReadWrite | fuse.OpenCreate, Mode: os.FileMode(0644)}, &fuse.CreateResponse{})
-	require.NoError(t, err)
+	require.NoError(f.t, err)
 	h := handle.(*FileHandle)
 	f.write(h, "old")
-	require.NoError(t, h.Flush(nil, nil))
+	require.NoError(f.t, h.Flush(nil, nil))
 	f.write(h, "OLD BYTES")
+	f.calls = nil
+	return h
+}
+
+// The folder is renamed through the mount between the flush's remove and its create: the flush
+// creates the file under the folder's new name.
+func TestFlushWhoseFolderIsRenamedThroughTheMountAfterItsRemoveUploadsUnderTheNewName(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChangedIn()
+	f.beforeCreate = func() {
+		require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "d", NewName: "e"}, f.root))
+	}
+
+	assert.NoError(t, h.Flush(nil, nil))
+	assert.Equal(t, "OLD BYTES", f.read("/e/f"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// Accepted: a rename of a folder above the file does not hold the file's path lock. The flush
+// gives up when the folder's node has not moved after a few attempts.
+func TestFlushBesideARenameOfItsFolderThroughTheMountFails(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChangedIn()
 	var flushErr error
 	f.afterRename = func() { flushErr = h.Flush(nil, nil) }
 

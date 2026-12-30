@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"bazil.org/fuse"
 	"bazil.org/fuse/fs"
@@ -68,8 +69,9 @@ type FileINode struct {
 	unlinked atomic.Bool
 	// The path names another HopsFS file, put there by another client: not uploaded or cached.
 	nameLost atomic.Bool
-	// Held by a rename or delete of this file until its node is updated, and by a flush while
-	// it checks, removes and creates the path. Never held during an upload.
+	// Held by a rename or delete of this file, and by a rename over it, until its node is
+	// updated, and by a flush while it checks, removes and creates the path. Never held during
+	// an upload.
 	pathMutex sync.Mutex
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
@@ -253,10 +255,18 @@ func (file *FileINode) flushToDFS(operation string) error {
 	defer file.InvalidateMetadataCache()
 
 	op := file.FileSystem.RetryPolicy.StartOperation()
+	parentGone := 0
 	for {
 		logger.Debug("Flush Attempt", file.logInfo(logger.Fields{Operation: operation}))
 		err := file.flushAttempt(operation)
 		logger.Debug("Flush Attempt completed", file.logInfo(logger.Fields{Operation: operation}))
+		if err == errParentGone {
+			parentGone++
+			if parentGone >= maxParentGoneAttempts || !op.ShouldRetry("Flush() %s", err) {
+				return syscall.ENOENT
+			}
+			continue
+		}
 		if err == errNameLost {
 			if file.unlinked.Load() {
 				file.isDirty = false
@@ -283,6 +293,38 @@ func (file *FileINode) flushToDFS(operation string) error {
 
 // errNameLost: the path is no longer this file's (unlinked, or another file has it), nothing was uploaded.
 var errNameLost = errors.New("the path no longer names the open file")
+
+// errParentGone: the create of a flush found no parent folder. A rename of a folder above the
+// file through this mount gives this until the folder's node has moved.
+var errParentGone = errors.New("the parent folder of the open file is gone")
+
+// Flush attempts that may end with errParentGone before the flush fails with ENOENT.
+const maxParentGoneAttempts = 3
+
+// lockPaths locks the path locks of the file a rename moves and of the file it replaces, either
+// of which may be nil, and returns their unlock. Two files are locked in address order, so that
+// renames in opposite directions do not deadlock.
+func lockPaths(a, b *FileINode) func() {
+	if a == nil || a == b {
+		a, b = b, nil
+	}
+	if a == nil {
+		return func() {}
+	}
+	if b == nil {
+		a.pathMutex.Lock()
+		return a.pathMutex.Unlock
+	}
+	if uintptr(unsafe.Pointer(a)) > uintptr(unsafe.Pointer(b)) {
+		a, b = b, a
+	}
+	a.pathMutex.Lock()
+	b.pathMutex.Lock()
+	return func() {
+		b.pathMutex.Unlock()
+		a.pathMutex.Unlock()
+	}
+}
 
 // hasLostNameLocked reports whether the path names another HopsFS file than the staging copy's,
 // and records it in nameLost. A missing path or an unknown file id is not lost.
@@ -345,6 +387,10 @@ func (file *FileINode) recreateForFlush(operation string) (HdfsWriter, error) {
 		if lost, _ := file.hasLostNameLocked(operation); lost {
 			return nil, errNameLost
 		}
+	}
+	if err == syscall.ENOENT {
+		logger.Warn("No parent folder to create the file in during flush", file.logInfo(logger.Fields{Operation: operation}))
+		return nil, errParentGone
 	}
 	if err != nil {
 		logger.Error("Error creating file in DFS", file.logInfo(logger.Fields{Operation: operation, Error: err}))
