@@ -197,12 +197,13 @@ upload           write the whole staging copy into it</code></pre>
 
 <h2 id="flow">6. A save, step by step</h2>
 <p>This is what happens when a changed file is closed or fsynced. Functions: <code>flushToDFS</code>, <code>flushAttempt</code> and <code>recreateForFlush</code> in <code>File.go</code>.</p>
-<p>Steps 2 to 5 run while holding the file's path lock (section 8.4), so the file cannot be renamed through this mount in the middle of them. The lock is released before the upload in step 6.</p>
+<p>Steps 2 to 5 run while holding the file's path lock (section 8.4), so the file cannot be renamed, deleted or renamed over through this mount in the middle of them. The lock is released before the upload in step 6.</p>
 <ol class="steps">
   <li><div class="title">Was the file deleted or replaced through this mount?</div>
     <div>Checks the <code>unlinked</code> mark.</div>
     <div class="exit"><span class="tag ok">yes</span> Clear "changed", return success, upload nothing. Done.</div></li>
   <li><div class="title">Does the path still hold our file?</div>
+    <div>First the <code>unlinked</code> mark is read again, now under the path lock: a delete or rename over that landed since step 1 ends the flush as in step 1.</div>
     <div><code>hasLostNameLocked</code>, called from <code>recreateForFlush</code>: stat the path, compare the id with <code>stagedFileID</code>.</div>
     <div class="exit"><span class="tag bad">another id</span> Return <code>ESTALE</code>. Nothing removed, nothing uploaded.</div>
     <div class="exit"><span class="tag info">nothing there</span> Not lost. Continue: the file will be created again.</div>
@@ -213,7 +214,8 @@ upload           write the whole staging copy into it</code></pre>
     <div class="exit"><span class="tag warn">other error</span> Return it. If the error is one the mount retries (a connection failure, a busy NameNode), the outer retry loop starts again from step 2; an error such as "permission denied" ends the flush.</div></li>
   <li><div class="title">Create the file, without overwrite</div>
     <div>Create passes <code>overwrite = false</code>.</div>
-    <div class="exit"><span class="tag bad">"already exists"</span> Another client created a file here since step 3. Check again; return <code>ESTALE</code> if it is not ours.</div></li>
+    <div class="exit"><span class="tag bad">"already exists"</span> Another client created a file here since step 3. Check again; return <code>ESTALE</code> if it is not ours.</div>
+    <div class="exit"><span class="tag warn">"no such folder"</span> The folder above the file is gone, usually because it is being renamed through this mount. Start again from step 2, up to three attempts in all (section 8.4).</div></li>
   <li><div class="title">Remember the new id</div>
     <div>The file just created is now "our file": <code>stagedFileID</code> takes its id.</div></li>
   <li><div class="title">Upload the staging copy and close the writer</div>
@@ -289,8 +291,8 @@ upload           write the whole staging copy into it</code></pre>
 <h2 id="files">9. Where the code is</h2>
 <div class="tablewrap"><table>
   <tr><th>File</th><th>What it holds</th></tr>
-  <tr><td><code>File.go</code></td><td>The three fields and the path lock; <code>hasLostNameLocked</code>; <code>recreateForFlush</code> (check, remove, create under the path lock); <code>removeOnce</code>; <code>fileIDOf</code>; the success or <code>ESTALE</code> decision in <code>flushToDFS</code>; cleanup in <code>closeStaging</code>.</td></tr>
-  <tr><td><code>Dir.go</code></td><td>Delete marks the open file <code>unlinked</code>. Rename of a file holds that file's <code>pathMutex</code> and marks a replaced destination <code>unlinked</code>.</td></tr>
+  <tr><td><code>File.go</code></td><td>The three fields and the path lock; <code>hasLostNameLocked</code>; <code>recreateForFlush</code> (check, remove, create under the path lock); <code>lockPaths</code> (the two locks of a rename, in a fixed order); <code>removeOnce</code>; <code>fileIDOf</code>; the success or <code>ESTALE</code> decision and the retry of a create without its folder in <code>flushToDFS</code>; cleanup in <code>closeStaging</code>.</td></tr>
+  <tr><td><code>Dir.go</code></td><td>Delete holds the file's <code>pathMutex</code> and marks the open file <code>unlinked</code>. Rename of a file holds the <code>pathMutex</code> of that file and of the file it replaces, and marks the replaced one <code>unlinked</code>.</td></tr>
   <tr><td><code>StagingFileCache.go</code></td><td>Cache entries carry a file id, given to <code>Put</code> and compared in <code>Get</code>.</td></tr>
   <tr><td><code>HdfsWriter.go</code>, <code>HdfsReader.go</code></td><td>A <code>FileId()</code> method on each, passing through what the client library reports.</td></tr>
   <tr><td><code>FlushLostName_test.go</code></td><td>Unit tests against a small fake HopsFS. Its hooks place "another client" at an exact point of a flush, which a real HopsFS cannot do: this is where the timing cases of section 8 are tested.</td></tr>
@@ -301,6 +303,7 @@ upload           write the whole staging copy into it</code></pre>
 <div class="tablewrap"><table>
   <tr><th>Gap</th><th>What can still happen</th><th>Why it is left</th></tr>
   <tr><td>Between the stat (step 2) and the remove (step 3)</td><td>A save by another client landing in those milliseconds is still removed.</td><td>HopsFS has no "remove only if the id is N" call. Closing it needs a NameNode change.</td></tr>
+  <tr><td>The same gap, reached from this mount by two folder renames: the file's folder is moved away and another folder, holding a file of the same name, takes its name</td><td>The flush removes that other file.</td><td>Accepted: both renames must land within the same few milliseconds. Closing it needs a mount-wide lock that makes folder renames run one at a time.</td></tr>
   <tr><td>A create whose answer is lost</td><td>The retry finds a file it does not recognise as its own: <code>ESTALE</code>, and an empty file is left at the path.</td><td>Rare; the error is reported, nothing is overwritten.</td></tr>
   <tr><td>A folder above an open file is renamed through the mount, and the file's close checks its path in the milliseconds before the mount has moved the folder's node</td><td>The flush retries its create and normally lands under the new path. If the folder's node has still not moved after three attempts (a few seconds), the close returns <code>ENOENT</code>; when the flush had already removed the old file, HopsFS then holds neither version.</td><td>Covering it fully needs a lock along the file's parent folders. The retry covers the window as it occurs in practice.</td></tr>
   <tr><td>Another client deletes the file while it is open here with changes</td><td>The close creates it again with this mount's bytes. A delete from another pod can be undone this way.</td><td>Accepted on purpose: a save by path in an editor does the same, and failing the close needs a flag and several special cases (section 5).</td></tr>
