@@ -23,6 +23,14 @@ func NewHdfsReader(backendReader *hdfs.FileReader) ReadSeekCloser {
 	return &HdfsReader{BackendReader: backendReader}
 }
 
+// FileId returns the HopsFS file id the file had when it was opened, 0 when unknown.
+func (hr *HdfsReader) FileId() uint64 {
+	if info, ok := hr.BackendReader.Stat().(*hdfs.FileInfo); ok {
+		return info.FileId()
+	}
+	return 0
+}
+
 // Read a chunk of data
 func (hr *HdfsReader) Read(buffer []byte) (int, error) {
 	return hr.BackendReader.Read(buffer)
