@@ -35,6 +35,7 @@ type fakeHopsFS struct {
 	afterFailedCreate func() // runs once, when a create has failed
 	afterRemove       func() // runs once, when a remove was carried out: its answer is then lost
 	afterUpload       func() // runs once, when an upload was completed
+	beforeWrite       func() // runs once, when an upload's first bytes arrive
 	beforeCreate      func() // runs once, when a create arrives
 	beforeRemove      func() // runs once, when a remove arrives
 	rejectedRemove    func() // runs once, after a remove was refused with EBUSY and not carried out
@@ -70,6 +71,7 @@ func (w *fakeWriter) Truncate() error  { return syscall.ENOSYS }
 
 // The namenode finds the file by its id, so a writer of a deleted or replaced file fails.
 func (w *fakeWriter) Write(b []byte) (int, error) {
+	once(&w.fs.beforeWrite)()
 	if _, live := w.fs.content[w.id]; !live {
 		return 0, syscall.EIO
 	}
@@ -110,6 +112,11 @@ func newFakeHopsFS(t *testing.T) *fakeHopsFS {
 }
 
 func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
+	return newFakeHopsFSWith(t, cache, false)
+}
+
+// retrying: the mount reaches the fake through FaultTolerantHdfsAccessor, as in production.
+func newFakeHopsFSWith(t *testing.T, cache *StagingFileCache, retrying bool) *fakeHopsFS {
 	originalCache := StagingCache
 	t.Cleanup(func() {
 		if cache != nil {
@@ -204,7 +211,11 @@ func newFakeHopsFSWithCache(t *testing.T, cache *StagingFileCache) *fakeHopsFS {
 		return nil
 	}).AnyTimes()
 
-	fs, err := NewFileSystem([]HdfsAccessor{acc}, "/", []string{"*"}, false, false, NewDefaultRetryPolicy(clock), clock)
+	var accessor HdfsAccessor = acc
+	if retrying {
+		accessor = NewFaultTolerantHdfsAccessor(acc, NewDefaultRetryPolicy(clock))
+	}
+	fs, err := NewFileSystem([]HdfsAccessor{accessor}, "/", []string{"*"}, false, false, NewDefaultRetryPolicy(clock), clock)
 	require.NoError(t, err)
 	root, err := fs.Root()
 	require.NoError(t, err)
@@ -400,7 +411,7 @@ func TestFlushAfterAFailedFlushLeavesAFileAnotherClientMadeSince(t *testing.T) {
 }
 
 func TestFlushRetryAfterALostRemoveAnswerLeavesAFileAnotherClientMadeSince(t *testing.T) {
-	f := newFakeHopsFS(t)
+	f := newFakeHopsFSWith(t, nil, true)
 	h := f.savedThenChanged("f")
 	f.afterRemove = func() { f.put("/f", "new") }
 
@@ -411,7 +422,7 @@ func TestFlushRetryAfterALostRemoveAnswerLeavesAFileAnotherClientMadeSince(t *te
 }
 
 func TestFlushRetryAfterALostRemoveAnswerUploads(t *testing.T) {
-	f := newFakeHopsFS(t)
+	f := newFakeHopsFSWith(t, nil, true)
 	h := f.savedThenChanged("f")
 	f.afterRemove = func() {}
 
@@ -504,14 +515,34 @@ func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
 	var statted []string
 	f.onStat = func(path string) { statted = append(statted, path) }
 	f.afterRename = func() {
+		assert.False(t, h.File.pathMutex.TryLock(), "the rename holds the file's path lock")
 		go func() { flushed <- h.Flush(nil, nil) }()
 		time.Sleep(50 * time.Millisecond) // lets the flush reach the path lock the rename holds
 	}
 
 	require.NoError(t, f.root.Rename(nil, &fuse.RenameRequest{OldName: "f", NewName: "g"}, f.root))
-	assert.NoError(t, <-flushed)
+	select {
+	case err := <-flushed:
+		assert.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the flush did not finish")
+	}
 	assert.NotContains(t, statted, "/f")
 	assert.Equal(t, "OLD BYTES", f.read("/g"))
+	assert.NoError(t, h.Release(nil, nil))
+}
+
+// The file is deleted through the mount while its flush uploads: the retry must not make it again.
+func TestFlushOfAFileDeletedThroughTheMountDuringItsUploadLeavesItDeleted(t *testing.T) {
+	f := newFakeHopsFS(t)
+	h := f.savedThenChanged("f")
+	f.beforeWrite = func() {
+		require.NoError(t, f.root.Remove(nil, &fuse.RemoveRequest{Name: "f"}))
+	}
+
+	assert.NoError(t, h.Flush(nil, nil))
+	assert.Equal(t, []string{"REMOVE /f", "CREATE /f", "REMOVE /f"}, f.calls)
+	assert.Empty(t, f.ids)
 	assert.NoError(t, h.Release(nil, nil))
 }
 

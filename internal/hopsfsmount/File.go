@@ -28,7 +28,7 @@ import (
 //	dataMutex       (weight 3) - serializes I/O operations (read/write/truncate/flush)
 //	fileMutex       (weight 2) - serializes Open, Attr and metadata Setattr requests
 //	fileHandleMutex (weight 1) - protects activeHandles and fileProxy lifecycle
-//	pathMutex       (weight 1) - keeps the file's path and HopsFS in step (rename, flush)
+//	pathMutex       (weight 1) - keeps the file's path and HopsFS in step (rename, delete, flush)
 //	attrMu          (weight 0) - protects the cached Attrs and parent (attrCache)
 //
 // Rule: A goroutine holding a lock can only acquire locks with LOWER weight.
@@ -45,7 +45,7 @@ import (
 // INVALID (will cause deadlock):
 //   - fileHandleMutex (1) → dataMutex (3)
 //   - fileHandleMutex (1) → fileMutex (2)
-//   - pathMutex (1) → any lock but attrMu, fileHandleMutex included
+//   - pathMutex (1) → another lock of this file but attrMu, fileHandleMutex included
 //   - dataMutex (3) → fileMutex (2) or vice versa
 //   - attrMu (0) → any lock
 type FileINode struct {
@@ -68,8 +68,8 @@ type FileINode struct {
 	unlinked atomic.Bool
 	// The path names another HopsFS file, put there by another client: not uploaded or cached.
 	nameLost atomic.Bool
-	// Held by a rename of this file until its node has the new name, and by a flush while it
-	// checks, removes and creates the path. Never held during an upload.
+	// Held by a rename or delete of this file until its node is updated, and by a flush while
+	// it checks, removes and creates the path. Never held during an upload.
 	pathMutex sync.Mutex
 
 	readAccessCheckedPath string    // path the last passed checkReadAccess was for (protected by fileMutex)
@@ -281,7 +281,7 @@ func (file *FileINode) flushToDFS(operation string) error {
 	}
 }
 
-// errNameLost: the path names another file than the staging copy's, nothing was uploaded.
+// errNameLost: the path is no longer this file's (unlinked, or another file has it), nothing was uploaded.
 var errNameLost = errors.New("the path no longer names the open file")
 
 // hasLostNameLocked reports whether the path names another HopsFS file than the staging copy's,
@@ -321,6 +321,10 @@ func (file *FileINode) recreateForFlush(operation string) (HdfsWriter, error) {
 	file.pathMutex.Lock()
 	defer file.pathMutex.Unlock()
 
+	// Deleted or renamed over since the flush started: the path is not this file's to create.
+	if file.unlinked.Load() {
+		return nil, errNameLost
+	}
 	lost, err := file.hasLostNameLocked(operation)
 	if lost {
 		return nil, errNameLost
@@ -709,7 +713,6 @@ func (file *FileINode) NewFileHandle(existsInDFS bool, flags fuse.OpenFlags) (*F
 					return nil, err
 				}
 			}
-			fh.File.fileProxy = file.fileProxy
 			logger.Info("Opened file, Returning existing handle", fh.logInfo(logger.Fields{Operation: operation, Flags: fh.fileFlags}))
 		} else {
 			absPath := file.AbsolutePath()

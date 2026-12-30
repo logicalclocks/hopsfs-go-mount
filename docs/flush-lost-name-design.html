@@ -210,14 +210,14 @@ upload           write the whole staging copy into it</code></pre>
   <li><div class="title">Remove the file, once</div>
     <div><code>removeOnce</code> sends a single Remove with no automatic retry.</div>
     <div class="exit"><span class="tag info">"not found"</span> Nothing to remove. Continue to step 4.</div>
-    <div class="exit"><span class="tag warn">other error</span> Return it. The outer retry loop starts again from step 2.</div></li>
+    <div class="exit"><span class="tag warn">other error</span> Return it. If the error is one the mount retries (a connection failure, a busy NameNode), the outer retry loop starts again from step 2; an error such as "permission denied" ends the flush.</div></li>
   <li><div class="title">Create the file, without overwrite</div>
     <div>Create passes <code>overwrite = false</code>.</div>
     <div class="exit"><span class="tag bad">"already exists"</span> Another client created a file here since step 3. Check again; return <code>ESTALE</code> if it is not ours.</div></li>
   <li><div class="title">Remember the new id</div>
     <div>The file just created is now "our file": <code>stagedFileID</code> takes its id.</div></li>
   <li><div class="title">Upload the staging copy and close the writer</div>
-    <div class="exit"><span class="tag warn">write or close fails</span> Check the name again. If lost: <code>ESTALE</code>. If not: return the error, and the retry loop starts again from step 2.</div></li>
+    <div class="exit"><span class="tag warn">write or close fails</span> Check the name again. If lost: <code>ESTALE</code>. If not: return the error, and for an error the mount retries the loop starts again from step 2.</div></li>
   <li><div class="title">Success</div>
     <div>Clear "changed". With the staging cache on, a last stat refreshes the cached size and time, unless the path already holds another id.</div></li>
 </ol>
@@ -230,7 +230,7 @@ upload           write the whole staging copy into it</code></pre>
   <tr><td><code>stagedFileID</code></td><td>"My local copy belongs to HopsFS file number N." 0 means unknown.</td><td>Open, download, cache hit, each successful create in a flush</td><td>The comparison in <code>hasLostName</code>; stored with the staging cache entry</td></tr>
   <tr><td><code>unlinked</code></td><td>"This mount deleted me or renamed something over me while I was open."</td><td><code>DirINode.Remove</code> (delete), <code>DirINode.renameInt</code> (rename over)</td><td>Flush returns success and uploads nothing; staging copy is not cached</td></tr>
   <tr><td><code>nameLost</code></td><td>"The last check found my path holding another file, put there from outside."</td><td><code>hasLostName</code>, and two spots in <code>flushAttempt</code></td><td>Staging copy is not cached; "changed" is cleared at last close</td></tr>
-  <tr><td><code>pathMutex</code> (a lock)</td><td>"My path is being changed, or relied on, right now."</td><td>Held by a rename of this file, and by a flush during its check, remove and create</td><td>Keeps a flush from using a path HopsFS no longer has for the file (section 8.4)</td></tr>
+  <tr><td><code>pathMutex</code> (a lock)</td><td>"My path is being changed, or relied on, right now."</td><td>Held by a rename or delete of this file, and by a flush during its check, remove and create</td><td>Keeps a flush from using a path HopsFS no longer has for the file (section 8.4)</td></tr>
 </table></div>
 
 <h2 id="edge">8. The hard cases, one at a time</h2>
@@ -253,10 +253,11 @@ upload           write the whole staging copy into it</code></pre>
 <p><strong>What the code does:</strong> each file has one small lock, <code>pathMutex</code> .</p>
 <ul>
   <li>A rename of the file takes it just before the HopsFS call and releases it when the node has its new name (<code>renameInt</code>).</li>
+  <li>A delete of the file takes it for the HopsFS call and the <code>unlinked</code> mark (<code>DirINode.Remove</code>). A flush checks the mark again once it has the lock, on every attempt, so a delete that lands while a flush is starting or retrying is not undone.</li>
   <li>A flush takes it for its check, remove and create, and releases it before the upload (<code>recreateForFlush</code>).</li>
 </ul>
-<p>So a flush and a rename of the same file never interleave: the flush runs its three calls either entirely before the rename or entirely after the node has moved.</p>
-<p><strong>Why not the file's existing data lock:</strong> that lock is held for the whole upload, and a rename runs while holding its folder's lock. A rename waiting behind a ten-minute upload would freeze the whole folder for ten minutes. <code>pathMutex</code> is held for three short NameNode calls.</p>
+<p>So a flush and a rename or delete of the same file never interleave: the flush runs its check, remove and create either entirely before or entirely after.</p>
+<p><strong>Why not the file's existing data lock:</strong> that lock is held for the whole upload, and a rename runs while holding its folder's lock. A rename waiting behind a ten-minute upload would freeze the whole folder for ten minutes. <code>pathMutex</code> is held for the check, the remove and the create: a handful of NameNode calls, longer only when one of them is retried.</p>
 <p><strong>Cost:</strong> renames of different files do not share a lock, so they run in parallel as before. A rename waits only if it arrives while that same file's flush is in its check, remove and create.</p>
 <div class="box warn">
   <p><strong>Not covered, on purpose:</strong> a rename of a <em>folder</em> above the open file. A file's path is computed from its parent folders, so a folder rename changes it without touching the file's lock. A close of the file that lands in the few milliseconds between HopsFS applying the folder rename and the mount moving the folder's node finds no file under the old path, cannot create one there because the old folder is gone, and fails with <code>ENOENT</code> ("no such file"). Nothing is uploaded. Covering it would need one lock for the whole mount, which would force renames to run one at a time.</p>

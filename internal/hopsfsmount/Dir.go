@@ -318,6 +318,10 @@ func (dir *DirINode) Remove(ctx context.Context, req *fuse.RemoveRequest) error 
 
 	logger.Debug("Removing path", logger.Fields{Operation: Remove, Path: targetPath})
 	file, _ := dir.getChildInode(Remove, req.Name).(*FileINode)
+	if file != nil {
+		file.pathMutex.Lock()
+		defer file.pathMutex.Unlock()
+	}
 	err := dir.FileSystem.getDFSConnector().Remove(targetPath)
 	if err == nil {
 		dir.entriesChanged.Store(true)
