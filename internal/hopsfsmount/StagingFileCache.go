@@ -43,7 +43,7 @@ type CacheEntry struct {
 	handle     *os.File
 	size       int64
 	mtime      time.Time // modification time when cached, used to detect upstream changes
-	fileID     uint64    // HopsFS file id the copy belongs to, 0 when unknown: another id upstream is another file, whatever its size and mtime
+	fileID     uint64    // HopsFS file id the copy belongs to, 0 when unknown
 	lruElement *list.Element
 }
 

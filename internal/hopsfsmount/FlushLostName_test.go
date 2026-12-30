@@ -20,8 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fakeHopsFS answers a mock accessor from a map of paths, giving every created file a new file
-// id as the namenode does, and records the calls that change it.
+// fakeHopsFS answers a mock accessor from a map of paths and gives every created file a new id.
 type fakeHopsFS struct {
 	t          *testing.T
 	root       *DirINode
@@ -330,8 +329,7 @@ func TestFlushOfAnUnchangedNameUploadsEveryTime(t *testing.T) {
 	assert.NoError(t, h.Release(nil, nil))
 }
 
-// The flush removes the path itself before it creates it again: a retry after a failed create
-// finds the path absent and must go on.
+// A retry after a failed create finds the path absent and goes on.
 func TestFlushRetriesAfterItsOwnRemove(t *testing.T) {
 	f := newFakeHopsFS(t)
 	h := f.savedThenChanged("f")
@@ -372,8 +370,7 @@ func TestFlushOfAnOpenedFileReplacedByAnotherClientFailsWithESTALE(t *testing.T)
 	assert.Equal(t, "new", f.read("/f"))
 }
 
-// The flush removed the path and its create failed. Another client makes the file before the
-// retry: the retry must not take the path for its own.
+// Another client makes the file between a failed create and the retry.
 func TestFlushRetryLeavesAFileAnotherClientMadeAfterAFailedCreate(t *testing.T) {
 	f := newFakeHopsFS(t)
 	h := f.savedThenChanged("f")
@@ -457,8 +454,7 @@ func TestStagingCopyIsCachedAfterItsUpload(t *testing.T) {
 	assert.True(t, StagingCache.Contains("/f"))
 }
 
-// Another client replaces the file between the upload and the stat that follows it. That stat's
-// size and mtime are the replacement's: with them the cache would take the old copy for it.
+// Another client replaces the file between the upload and the stat that follows it.
 func TestStagingCopyOfAFileReplacedRightAfterItsUploadIsNotCached(t *testing.T) {
 	f := newFakeHopsFSWithCache(t, NewStagingFileCache(10))
 	h := f.savedThenChanged("f")
@@ -500,8 +496,7 @@ func TestFlushLeavesAFileAnotherClientMadeAfterItsRemove(t *testing.T) {
 	assert.NoError(t, h.Release(nil, nil))
 }
 
-// HopsFS has renamed the file and the mount has not moved its node yet: a flush that arrives then
-// waits for the node, and never looks at the old path.
+// A flush that arrives while the rename has not moved the node yet waits for it.
 func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
 	f := newFakeHopsFS(t)
 	h := f.savedThenChanged("f")
@@ -520,9 +515,7 @@ func TestFlushBesideARenameThroughTheMountUploadsUnderTheNewName(t *testing.T) {
 	assert.NoError(t, h.Release(nil, nil))
 }
 
-// Accepted: a rename of a folder above the file does not hold the file's path lock. A flush
-// between that rename's HopsFS call and the move of the folder's node finds no file under the
-// old path and fails to create one there.
+// Accepted: a rename of a folder above the file does not hold the file's path lock.
 func TestFlushBesideARenameOfItsFolderThroughTheMountFails(t *testing.T) {
 	f := newFakeHopsFS(t)
 	f.dirs["/d"] = true

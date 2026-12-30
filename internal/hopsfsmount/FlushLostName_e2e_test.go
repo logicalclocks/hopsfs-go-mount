@@ -3,9 +3,8 @@
 
 package hopsfsmount
 
-// Tests against a real HopsFS (NAMENODE_ADDRESS) of the close of a file whose name was deleted or
-// given to another file while a program held it open with unsaved changes (HABLE-465). What HopsFS
-// holds afterwards is read through a second client, which also plays the other pod.
+// Tests against a real HopsFS (NAMENODE_ADDRESS): the close of a file deleted or replaced while
+// open with unsaved changes. A second client reads the result and plays the other pod.
 
 import (
 	"fmt"
@@ -57,8 +56,7 @@ func (e *lostNameEnv) otherClientWrites(name, content string) {
 	require.NoError(e.t, w.Close())
 }
 
-// openChanged leaves name open with unsaved bytes. saved: HopsFS has an earlier version of it,
-// otherwise it is a new file that no close has uploaded yet.
+// openChanged leaves name open with unsaved bytes. saved: HopsFS has an earlier version of it.
 func (e *lostNameEnv) openChanged(name string, saved bool) *os.File {
 	if saved {
 		require.NoError(e.t, os.WriteFile(e.local(name), []byte("old"), 0644))
@@ -114,7 +112,7 @@ func TestCloseOfAFileDeletedAndMadeAgainThroughTheMountLeavesTheNewFile(t *testi
 	})
 }
 
-// The ticket's sequence: an atomic save over a file that another program holds open and changed.
+// An atomic save over a file that another program holds open and changed.
 func TestCloseOfAFileReplacedByARenameThroughTheMountLeavesTheNewFile(t *testing.T) {
 	savedAndNew(t, func(e *lostNameEnv, saved bool) {
 		t := e.t
