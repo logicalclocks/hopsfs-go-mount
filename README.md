@@ -53,6 +53,8 @@ Options:
         Log file path. By default the log is written to console
   -logLevel string
         logs to be printed. error, warn, info, debug, trace (default "info")
+  -maxPacketsInFlight int
+        Packets of 64 KB a file being written sends to the datanode before it waits for an ack. A file is written at no more than this many packets for each round trip to the datanode, so a higher value is faster when the datanode is far away, and leaves less of a shared line to other traffic (default 20)
   -maxUnreferencedNodes int
         Most nodes kept for directory entries that were listed but not looked up yet. Each lives for cacheListingAttrsSecs and takes about 600 bytes. Entries listed beyond this get no node and cost one backend call when looked up (default 400000)
   -maxReadaheadBytes int
