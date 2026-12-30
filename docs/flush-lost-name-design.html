@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saving an open file whose name was deleted or replaced</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --panel: #ffffff; --ink: #1d1d1f; --muted: #5f6368; --line: #dedad2;
+    --accent: #0b6e4f; --accent-soft: #e3f2ec; --bad: #b3261e; --bad-soft: #fbe9e7;
+    --warn: #8a5a00; --warn-soft: #fdf1d8; --info: #1f4e8c; --info-soft: #e6eefa;
+    --code-bg: #f1efe9;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #16171a; --panel: #1f2125; --ink: #e9e9ec; --muted: #a3a7ad; --line: #34373d;
+      --accent: #6fd3ae; --accent-soft: #17322a; --bad: #ff8a80; --bad-soft: #3a1d1b;
+      --warn: #f2c46d; --warn-soft: #3a2e14; --info: #9cc1f5; --info-soft: #1a2a40;
+      --code-bg: #2a2c31;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+  .layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); max-width: 1180px; margin: 0 auto; }
+  nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow-y: auto; padding: 28px 16px 28px 24px;
+    border-right: 1px solid var(--line); font-size: 14px; }
+  nav strong { display: block; margin-bottom: 10px; }
+  nav a { display: block; color: var(--muted); text-decoration: none; padding: 4px 0; }
+  nav a:hover { color: var(--accent); }
+  main { padding: 36px 40px 80px; min-width: 0; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 6px; }
+  h2 { font-size: 22px; margin: 56px 0 10px; padding-top: 14px; border-top: 1px solid var(--line); }
+  h3 { font-size: 17px; margin: 28px 0 6px; }
+  p { margin: 10px 0; max-width: 76ch; }
+  ul, ol { max-width: 76ch; padding-left: 22px; }
+  li { margin: 5px 0; }
+  .sub { color: var(--muted); margin-top: 0; }
+  code { background: var(--code-bg); padding: 1px 5px; border-radius: 4px; font: 13.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; max-width: 100%; }
+  pre code { background: none; padding: 0; }
+  .tablewrap { overflow-x: auto; margin: 14px 0; }
+  table { border-collapse: collapse; width: 100%; background: var(--panel); font-size: 14.5px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--code-bg); font-weight: 600; }
+  .box { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+    border-radius: 8px; padding: 12px 16px; margin: 16px 0; max-width: 80ch; }
+  .box.bad { border-left-color: var(--bad); }
+  .box.warn { border-left-color: var(--warn); }
+  .box.info { border-left-color: var(--info); }
+  .box p { margin: 4px 0; }
+  .tag { display: inline-block; font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+  .tag.ok { background: var(--accent-soft); color: var(--accent); }
+  .tag.bad { background: var(--bad-soft); color: var(--bad); }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); }
+  .tag.info { background: var(--info-soft); color: var(--info); }
+  td.badcell { background: var(--bad-soft); }
+  td.okcell { background: var(--accent-soft); }
+  .steps { list-style: none; padding: 0; margin: 16px 0; max-width: 84ch; counter-reset: step; }
+  .steps > li { counter-increment: step; position: relative; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 8px; padding: 12px 14px 12px 54px; margin: 0 0 22px; }
+  .steps > li::before { content: counter(step); position: absolute; left: 14px; top: 12px; width: 28px; height: 28px;
+    border-radius: 50%; background: var(--accent); color: var(--bg); font-weight: 700; text-align: center; line-height: 28px; }
+  .steps > li:not(:last-child)::after { content: "\2193"; position: absolute; left: 22px; bottom: -22px; color: var(--muted); }
+  .steps .title { font-weight: 600; }
+  .steps .exit { margin-top: 6px; font-size: 14.5px; }
+  .ref { color: var(--muted); font-size: 13px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px; }
+  .card h3 { margin-top: 0; }
+  @media (max-width: 860px) {
+    .layout { grid-template-columns: 1fr; }
+    nav { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+    main { padding: 24px 18px 60px; }
+    .cols { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+<nav>
+  <strong>Flush of a lost name</strong>
+  <a href="#short">1. The short version</a>
+  <a href="#save">2. How the mount saves a file</a>
+  <a href="#bug">3. The bug, step by step</a>
+  <a href="#idea">4. The idea: the file id</a>
+  <a href="#two">5. Two ways to lose a name</a>
+  <a href="#flow">6. A save, step by step</a>
+  <a href="#state">7. The fields</a>
+  <a href="#edge">8. The hard cases</a>
+  <a href="#files">9. Where the code is</a>
+  <a href="#risks">10. What it does not cover</a>
+  <a href="#evidence">11. Evidence</a>
+  <a href="#glossary">12. Glossary</a>
+</nav>
+<main>
+
+<h1>Closing a file must not overwrite another file</h1>
+<p class="sub">HABLE-465 &middot; hopsfs-go-mount &middot; 2026-12-30. Design of the check a close or fsync makes before it saves a file: what it protects, what it accepts, and where the code is. Code is named by function, in <code>internal/hopsfsmount</code>.</p>
+
+<h2 id="short">1. The short version</h2>
+<div class="box">
+  <p><strong>Before:</strong> when an application closes a changed file, the mount saves it to the file's <em>path</em>. It never checks that the path still holds the same file. If the file was deleted or replaced while it was open, the close puts the old bytes back.</p>
+  <p><strong>After:</strong> the mount remembers <em>which HopsFS file</em> its local copy came from, by file id. Before saving it checks that the path still holds that file. If it does not, nothing is uploaded and nothing is removed.</p>
+</div>
+<p>Everything else in the design exists to make that one check correct when things go wrong around it: retries, lost network answers, a rename running at the same moment, and the local cache of staging copies.</p>
+
+<h2 id="save">2. How the mount saves a file</h2>
+<p>Three parties are involved:</p>
+<div class="tablewrap"><table>
+  <tr><th>Party</th><th>What it is</th></tr>
+  <tr><td>The application</td><td>A program in a pod, working on <code>/hopsfs/...</code> as if it were a local disk.</td></tr>
+  <tr><td>The mount</td><td>The <code>hopsfs-mount</code> process in the pod's sidecar. It turns file operations into HopsFS calls. One per pod.</td></tr>
+  <tr><td>HopsFS</td><td>The shared filesystem. The NameNode holds the names; DataNodes hold the bytes.</td></tr>
+</table></div>
+<p>HopsFS files cannot be edited in the middle. So the mount works like this:</p>
+<ol>
+  <li><strong>Open for writing:</strong> the mount downloads the file into a local temporary file, the <strong>staging copy</strong>.</li>
+  <li><strong>Write:</strong> writes go to the staging copy only. HopsFS sees nothing yet.</li>
+  <li><strong>Close or fsync (the "flush"):</strong> the mount saves the staging copy back. Because HopsFS cannot overwrite in place, the save is three calls:
+    <pre><code>Remove(path)     delete whatever is at the path
+Create(path)     make a new, empty file there
+upload           write the whole staging copy into it</code></pre>
+  </li>
+</ol>
+<div class="box info">
+  <p><strong>Consequence worth remembering:</strong> every save through a mount deletes the file and makes a new one. The new file has a new HopsFS file id.</p>
+</div>
+
+<h2 id="bug">3. The bug, step by step</h2>
+<p>The three calls above use the path. Between the open and the close, the path can come to mean something else.</p>
+
+<h3>Case 1: an atomic save (rename over the open file)</h3>
+<p>Many tools save this way: write a new file next to the old one, then rename it over.</p>
+<div class="tablewrap"><table>
+  <tr><th style="width:4%">#</th><th style="width:32%">Application</th><th style="width:32%">Mount</th><th>HopsFS, path <code>f</code></th></tr>
+  <tr><td>1</td><td>opens <code>f</code>, writes <code>OLD BYTES</code>, keeps it open</td><td>staging copy of <code>f</code> holds <code>OLD BYTES</code>, marked changed</td><td><code>"old"</code> (file id 100)</td></tr>
+  <tr><td>2</td><td>writes <code>f.new</code> = <code>new</code>, closes it</td><td>uploads <code>f.new</code></td><td><code>"old"</code> (id 100)</td></tr>
+  <tr><td>3</td><td>renames <code>f.new</code> to <code>f</code></td><td>sends the rename</td><td><code>"new"</code> (id 101). File 100 is gone.</td></tr>
+  <tr><td>4</td><td>closes the handle from step 1</td><td class="badcell"><strong>Before:</strong> Remove(<code>f</code>), Create(<code>f</code>), upload <code>OLD BYTES</code></td><td class="badcell"><code>"OLD BYTES"</code> (id 102). The new save is lost.</td></tr>
+  <tr><td>4</td><td>same</td><td class="okcell"><strong>After:</strong> the file was marked at step 3; uploads nothing</td><td class="okcell"><code>"new"</code> (id 101)</td></tr>
+</table></div>
+
+<h3>Case 2: delete while open</h3>
+<div class="tablewrap"><table>
+  <tr><th style="width:4%">#</th><th style="width:32%">Application</th><th style="width:32%">Mount</th><th>HopsFS, path <code>g</code></th></tr>
+  <tr><td>1</td><td>opens <code>g</code>, writes, keeps it open</td><td>staging copy marked changed</td><td>exists (id 200)</td></tr>
+  <tr><td>2</td><td>deletes <code>g</code></td><td>sends the remove</td><td>does not exist</td></tr>
+  <tr><td>3</td><td>closes the handle</td><td class="badcell"><strong>Before:</strong> Remove fails (ignored), Create(<code>g</code>), upload</td><td class="badcell">exists again (id 201)</td></tr>
+  <tr><td>3</td><td>same</td><td class="okcell"><strong>After:</strong> uploads nothing</td><td class="okcell">does not exist</td></tr>
+</table></div>
+<p>Python's <code>tempfile.TemporaryFile</code> is exactly case 2: it creates a file, deletes it at once, and keeps writing to the open handle. Before, every such temporary file came back into the folder at close.</p>
+
+<h3>Case 3: the same, done by another pod</h3>
+<p>If the rename, delete or save in the tables above comes from another pod (another mount) or any other HopsFS client, the result was the same: the later close silently won with old bytes. The difference for the design is that this mount is not told about the change. It has to find out.</p>
+
+<h2 id="idea">4. The idea: the file id</h2>
+<p>HopsFS gives every file a number, the <strong>file id</strong>. A path can be handed from one file to another; an id cannot. So the mount keeps, for each open file, the id of the HopsFS file its staging copy belongs to. The field is <code>stagedFileID</code>.</p>
+<div class="tablewrap"><table>
+  <tr><th>When the staging copy is bound to a file</th><th>Where the id comes from</th><th>Code</th></tr>
+  <tr><td>A new file is created</td><td>the writer returned by Create</td><td><code>createStagingFile</code></td></tr>
+  <tr><td>An existing file is downloaded</td><td>the reader the bytes came from</td><td><code>downloadToStaging</code></td></tr>
+  <tr><td>An existing file is served from the staging cache</td><td>the stat that validated the cache entry</td><td><code>createStagingFile</code>, <code>StagingFileCache.GetOrLoad</code></td></tr>
+  <tr><td>A flush has just created the file again</td><td>the writer returned by that Create</td><td><code>recreateForFlush</code></td></tr>
+</table></div>
+<p>The check itself is small: stat the path, compare the id found there with <code>stagedFileID</code>.</p>
+<div class="box info">
+  <p><strong>Why a separate field?</strong> The mount already caches attributes, including an inode number, for every file. But a lookup or a directory listing refreshes that cache with whatever file has the name <em>now</em>. That is precisely the value that must not be trusted here.</p>
+</div>
+<p>The ids come from hopsfs-go-client: <code>FileWriter.FileId()</code> for a file being written and <code>FileInfo.FileId()</code> for a stat or an open reader. Both return 0 when the NameNode sent no id, so "unknown" is always 0.</p>
+
+<h2 id="two">5. Two ways to lose a name, two outcomes</h2>
+<p>"Losing the name" means: the path now holds a <em>different</em> file than the one the staging copy came from. It can happen in two ways, and the mount answers them differently.</p>
+<div class="cols">
+  <div class="card">
+    <h3>Through this mount <span class="tag ok">close succeeds</span></h3>
+    <p>A program in the same pod deleted the file or renamed another file over it.</p>
+    <p><strong>How the mount knows:</strong> it carried out the delete or rename itself, so it marks the open file <code>unlinked</code> at that moment.</p>
+    <p><strong>At close:</strong> nothing is uploaded, close returns success.</p>
+    <p><strong>Why success:</strong> this is what a local disk does. Writing to a file you deleted is allowed; the bytes disappear when you close it; no error.</p>
+  </div>
+  <div class="card">
+    <h3>By another client <span class="tag bad">close fails, ESTALE</span></h3>
+    <p>Another pod, or any other HopsFS client, replaced or saved the file, so the path holds another file now.</p>
+    <p><strong>How the mount knows:</strong> it does not, until the save. The stat before the remove finds another id.</p>
+    <p><strong>At close:</strong> nothing is uploaded, nothing is removed, close or fsync returns <code>ESTALE</code> ("stale file handle").</p>
+    <p><strong>Why an error:</strong> the program has changes that were not saved and did nothing to cause that. Dropping them silently would be data loss without notice.</p>
+  </div>
+</div>
+<div class="box warn">
+  <p><strong>A plain save by another pod also counts.</strong> Because every save through a mount makes a new file (section 2), a save of <code>f</code> by pod B changes the id. If pod A still has <code>f</code> open with changes, A's close fails with <code>ESTALE</code> and B's save is kept. Before, A's close silently overwrote B.</p>
+</div>
+<div class="box info">
+  <p><strong>A delete by another pod is not a lost name.</strong> If the path holds no file at all, the close creates the file again with the open file's bytes, as the mount always did and as a save by path does in an editor. Only a <em>different file</em> at the path is protected. Failing that close instead was considered and dropped: the flush removes the path itself before it creates it again, so telling "my own flush removed it" apart from "another client removed it" needs extra state and several special cases.</p>
+</div>
+<p>Two handles on the same file inside one mount are not affected: they share one in-memory node and one staging copy.</p>
+
+<h2 id="flow">6. A save, step by step</h2>
+<p>This is what happens when a changed file is closed or fsynced. Functions: <code>flushToDFS</code>, <code>flushAttempt</code> and <code>recreateForFlush</code> in <code>File.go</code>.</p>
+<p>Steps 2 to 5 run while holding the file's path lock (section 8.4), so the file cannot be renamed through this mount in the middle of them. The lock is released before the upload in step 6.</p>
+<ol class="steps">
+  <li><div class="title">Was the file deleted or replaced through this mount?</div>
+    <div>Checks the <code>unlinked</code> mark.</div>
+    <div class="exit"><span class="tag ok">yes</span> Clear "changed", return success, upload nothing. Done.</div></li>
+  <li><div class="title">Does the path still hold our file?</div>
+    <div><code>hasLostNameLocked</code>, called from <code>recreateForFlush</code>: stat the path, compare the id with <code>stagedFileID</code>.</div>
+    <div class="exit"><span class="tag bad">another id</span> Return <code>ESTALE</code>. Nothing removed, nothing uploaded.</div>
+    <div class="exit"><span class="tag info">nothing there</span> Not lost. Continue: the file will be created again.</div>
+    <div class="exit"><span class="tag info">id unknown (0)</span> Skip the check and save by path.</div></li>
+  <li><div class="title">Remove the file, once</div>
+    <div><code>removeOnce</code> sends a single Remove with no automatic retry.</div>
+    <div class="exit"><span class="tag info">"not found"</span> Nothing to remove. Continue to step 4.</div>
+    <div class="exit"><span class="tag warn">other error</span> Return it. The outer retry loop starts again from step 2.</div></li>
+  <li><div class="title">Create the file, without overwrite</div>
+    <div>Create passes <code>overwrite = false</code>.</div>
+    <div class="exit"><span class="tag bad">"already exists"</span> Another client created a file here since step 3. Check again; return <code>ESTALE</code> if it is not ours.</div></li>
+  <li><div class="title">Remember the new id</div>
+    <div>The file just created is now "our file": <code>stagedFileID</code> takes its id.</div></li>
+  <li><div class="title">Upload the staging copy and close the writer</div>
+    <div class="exit"><span class="tag warn">write or close fails</span> Check the name again. If lost: <code>ESTALE</code>. If not: return the error, and the retry loop starts again from step 2.</div></li>
+  <li><div class="title">Success</div>
+    <div>Clear "changed". With the staging cache on, a last stat refreshes the cached size and time, unless the path already holds another id.</div></li>
+</ol>
+<p>A brand new file takes a shorter road. The writer from its Create is still open, so the first save uploads straight into it: no stat, no remove, no second create. The name check runs there only if that upload fails.</p>
+
+<h2 id="state">7. The fields</h2>
+<p>Three pieces of state and one lock. All live on <code>FileINode</code>, the mount's in-memory object for one file. The three pieces of state are reset when the last handle on the file closes (<code>closeStaging</code>).</p>
+<div class="tablewrap"><table>
+  <tr><th>Field</th><th>Plain meaning</th><th>Set when</th><th>Used for</th></tr>
+  <tr><td><code>stagedFileID</code></td><td>"My local copy belongs to HopsFS file number N." 0 means unknown.</td><td>Open, download, cache hit, each successful create in a flush</td><td>The comparison in <code>hasLostName</code>; stored with the staging cache entry</td></tr>
+  <tr><td><code>unlinked</code></td><td>"This mount deleted me or renamed something over me while I was open."</td><td><code>DirINode.Remove</code> (delete), <code>DirINode.renameInt</code> (rename over)</td><td>Flush returns success and uploads nothing; staging copy is not cached</td></tr>
+  <tr><td><code>nameLost</code></td><td>"The last check found my path holding another file, put there from outside."</td><td><code>hasLostName</code>, and two spots in <code>flushAttempt</code></td><td>Staging copy is not cached; "changed" is cleared at last close</td></tr>
+  <tr><td><code>pathMutex</code> (a lock)</td><td>"My path is being changed, or relied on, right now."</td><td>Held by a rename of this file, and by a flush during its check, remove and create</td><td>Keeps a flush from using a path HopsFS no longer has for the file (section 8.4)</td></tr>
+</table></div>
+
+<h2 id="edge">8. The hard cases, one at a time</h2>
+<p>Each of these is a situation where the simple check from section 4 is not enough. Each explains a piece of code that otherwise looks unmotivated.</p>
+
+<h3>8.1 A retry after the flush's own remove</h3>
+<p><strong>Problem:</strong> step 3 removes the file. Suppose step 4 or 6 then fails on a network error and the flush retries. Step 2 now finds nothing at the path.</p>
+<p><strong>What the code does:</strong> nothing special. "Nothing at the path" is not a lost name, so the retry goes on, its remove answers "not found", and it creates the file. A file <em>found</em> at the path with another id is still treated as another client's.</p>
+
+<h3>8.2 A remove whose answer was lost (<code>removeOnce</code>)</h3>
+<p><strong>Problem:</strong> the mount's HopsFS accessor retries failed calls on its own. Imagine: Remove is sent, HopsFS carries it out, the connection drops before the answer arrives. Meanwhile another client creates a file at the path. The automatic retry sends Remove again and deletes that client's file.</p>
+<p><strong>What the code does:</strong> the flush calls Remove exactly once, going around the retrying wrapper, and returns the error. The flush's own retry loop then starts again from the name check, which looks at what is at the path now before touching anything.</p>
+
+<h3>8.3 A file appears between remove and create (create without overwrite)</h3>
+<p><strong>Problem:</strong> between step 3 and step 4 the path is empty for a moment. Another client can create a file there. With <code>overwrite = true</code> the flush would destroy it.</p>
+<p><strong>What the code does:</strong> create passes <code>overwrite = false</code>. HopsFS answers "already exists", the flush checks the name, and returns <code>ESTALE</code>.</p>
+
+<h3 id="rename">8.4 A rename of the file through the same mount at the same moment (<code>pathMutex</code>)</h3>
+<p><strong>Problem:</strong> a rename through the mount is two steps: first HopsFS is told, then the mount's in-memory node gets its new path. If another thread flushes the same file between those two steps, the flush uses the <em>old</em> path. Its stat finds nothing there, so it would create a second file under the old name and upload into it, leaving the renamed file with its old bytes.</p>
+<p><strong>What the code does:</strong> each file has one small lock, <code>pathMutex</code> .</p>
+<ul>
+  <li>A rename of the file takes it just before the HopsFS call and releases it when the node has its new name (<code>renameInt</code>).</li>
+  <li>A flush takes it for its check, remove and create, and releases it before the upload (<code>recreateForFlush</code>).</li>
+</ul>
+<p>So a flush and a rename of the same file never interleave: the flush runs its three calls either entirely before the rename or entirely after the node has moved.</p>
+<p><strong>Why not the file's existing data lock:</strong> that lock is held for the whole upload, and a rename runs while holding its folder's lock. A rename waiting behind a ten-minute upload would freeze the whole folder for ten minutes. <code>pathMutex</code> is held for three short NameNode calls.</p>
+<p><strong>Cost:</strong> renames of different files do not share a lock, so they run in parallel as before. A rename waits only if it arrives while that same file's flush is in its check, remove and create.</p>
+<div class="box warn">
+  <p><strong>Not covered, on purpose:</strong> a rename of a <em>folder</em> above the open file. A file's path is computed from its parent folders, so a folder rename changes it without touching the file's lock. A close of the file that lands in the few milliseconds between HopsFS applying the folder rename and the mount moving the folder's node finds no file under the old path, cannot create one there because the old folder is gone, and fails with <code>ENOENT</code> ("no such file"). Nothing is uploaded. Covering it would need one lock for the whole mount, which would force renames to run one at a time.</p>
+</div>
+
+<h3>8.5 The staging cache</h3>
+<p><strong>Background:</strong> to avoid downloading a file again on the next open, the mount can keep staging copies in a cache keyed by path. An entry is valid only if the file's size and modification time in HopsFS still match.</p>
+<p><strong>Problem:</strong> a staging copy whose upload was refused holds bytes that are not in HopsFS. If it went into the cache, a later open of that path could be served those bytes. Also, a different file with the same size and time would match.</p>
+<p><strong>What the code does:</strong></p>
+<ul>
+  <li>A staging copy is not cached when <code>unlinked</code> or <code>nameLost</code> is set (<code>closeStaging</code>).</li>
+  <li>Cache entries carry the file id, and an entry with another id than the file in HopsFS is treated as stale (<code>StagingFileCache.Get</code>).</li>
+  <li>If the last stat of a flush already sees another id at the path, <code>nameLost</code> is set so the copy is not cached (end of <code>flushAttempt</code>).</li>
+</ul>
+
+<h3>8.6 Refused changes must not be uploaded later</h3>
+<p><strong>Problem:</strong> after an <code>ESTALE</code>, the file is still marked "changed". The in-memory node can outlive the handle. A later open of the same node would load a fresh copy and, still marked changed, upload it at close for no reason.</p>
+<p><strong>What the code does:</strong> when the last handle closes with <code>nameLost</code> set, "changed" is cleared (<code>closeStaging</code>).</p>
+
+<h3>8.7 Opening a node that was deleted earlier</h3>
+<p><strong>Problem:</strong> the kernel can keep a node after its file was deleted. If a new file later appears at that path and is opened through the same node, a leftover <code>unlinked</code> mark would make its saves vanish.</p>
+<p><strong>What the code does:</strong> the first handle opened on a node clears <code>unlinked</code> (<code>NewFileHandle</code>).</p>
+
+<h3>8.8 No file id available</h3>
+<p>If the id is 0 (an older NameNode answer, or a test double that has none), there is nothing to compare. The name check reports "not lost" and the flush saves by path, with a create that does not overwrite.</p>
+
+<h2 id="files">9. Where the code is</h2>
+<div class="tablewrap"><table>
+  <tr><th>File</th><th>What it holds</th></tr>
+  <tr><td><code>File.go</code></td><td>The three fields and the path lock; <code>hasLostNameLocked</code>; <code>recreateForFlush</code> (check, remove, create under the path lock); <code>removeOnce</code>; <code>fileIDOf</code>; the success or <code>ESTALE</code> decision in <code>flushToDFS</code>; cleanup in <code>closeStaging</code>.</td></tr>
+  <tr><td><code>Dir.go</code></td><td>Delete marks the open file <code>unlinked</code>. Rename of a file holds that file's <code>pathMutex</code> and marks a replaced destination <code>unlinked</code>.</td></tr>
+  <tr><td><code>StagingFileCache.go</code></td><td>Cache entries carry a file id, given to <code>Put</code> and compared in <code>Get</code>.</td></tr>
+  <tr><td><code>HdfsWriter.go</code>, <code>HdfsReader.go</code></td><td>A <code>FileId()</code> method on each, passing through what the client library reports.</td></tr>
+  <tr><td><code>FlushLostName_test.go</code></td><td>Unit tests against a small fake HopsFS. Its hooks place "another client" at an exact point of a flush, which a real HopsFS cannot do: this is where the timing cases of section 8 are tested.</td></tr>
+  <tr><td><code>FlushLostName_e2e_test.go</code></td><td>Tests against a real HopsFS and a real mount, with a second client playing "another pod". They check what the fake assumes: that the NameNode sends ids, that every save changes the id, and that <code>ESTALE</code> reaches the program.</td></tr>
+</table></div>
+
+<h2 id="risks">10. What it does not cover</h2>
+<div class="tablewrap"><table>
+  <tr><th>Gap</th><th>What can still happen</th><th>Why it is left</th></tr>
+  <tr><td>Between the stat (step 2) and the remove (step 3)</td><td>A save by another client landing in those milliseconds is still removed.</td><td>HopsFS has no "remove only if the id is N" call. Closing it needs a NameNode change.</td></tr>
+  <tr><td>A create whose answer is lost</td><td>The retry finds a file it does not recognise as its own: <code>ESTALE</code>, and an empty file is left at the path.</td><td>Rare; the error is reported, nothing is overwritten.</td></tr>
+  <tr><td>A folder above an open file is renamed through the mount, and the file's close checks its path in the milliseconds before the mount has moved the folder's node</td><td>That close returns <code>ENOENT</code> and its changes are not uploaded.</td><td>Covering it needs a mount-wide lock, which would make renames run one at a time. A unit test pins the behaviour.</td></tr>
+  <tr><td>Another client deletes the file while it is open here with changes</td><td>The close creates it again with this mount's bytes. A delete from another pod can be undone this way.</td><td>Accepted on purpose: a save by path in an editor does the same, and failing the close needs a flag and several special cases (section 5).</td></tr>
+  <tr><td>File id unknown</td><td>Saved by path as before.</td><td>Nothing to compare with.</td></tr>
+  <tr><td>A file opened but not yet read or written when its name is taken</td><td>The first read or write loads the bytes of the file that has the name now.</td><td>A separate problem, tracked as HOPSFS-492.</td></tr>
+</table></div>
+
+<h2 id="evidence">11. Evidence</h2>
+<h3>Tests</h3>
+<ul>
+  <li>The unit tests pass with the race detector, 20 times in a row.</li>
+  <li>The end-to-end tests fail in 6 of 8 on the code before this design, which shows they detect the problem.</li>
+</ul>
+<h3>Real cluster (3 nodes, 2026-12-29), mount before against mount after</h3>
+<p>Pods of one project, each with its own mount; results read back from a third pod.</p>
+<div class="tablewrap"><table>
+  <tr><th>Case</th><th>Before</th><th>After</th></tr>
+  <tr><td>Rename a new file over an open, changed file</td><td class="badcell"><code>OLD BYTES</code></td><td class="okcell"><code>new</code></td></tr>
+  <tr><td>Delete an open, changed file</td><td class="badcell">the file comes back</td><td class="okcell">stays deleted</td></tr>
+  <tr><td><code>tempfile.TemporaryFile</code></td><td class="badcell">its bytes stay in the folder</td><td class="okcell">nothing left</td></tr>
+  <tr><td>Plain save</td><td class="okcell">saved</td><td class="okcell">saved</td></tr>
+  <tr><td>Another pod renames a file over it, then close</td><td class="badcell">close succeeds, <code>OLD BYTES</code> wins</td><td class="okcell">close fails with <code>ESTALE</code>, <code>new</code> kept</td></tr>
+  <tr><td>Another pod saves it in place, then close</td><td class="badcell">close succeeds, <code>OLD BYTES</code> wins</td><td class="okcell"><code>ESTALE</code>, other save kept</td></tr>
+</table></div>
+<p>The run predates the decision to create a file again that another client deleted, so that case is not in the table; the tests cover it.</p>
+<h3>Cost</h3>
+<p>By design: one extra stat per save of a changed, existing file. Nothing on reads, writes, new files or unchanged files.</p>
+<p>Measured on the same cluster (median per operation, four rounds of 200 operations, mounts alternated):</p>
+<div class="tablewrap"><table>
+  <tr><th>Case</th><th>Before, per round</th><th>After, per round</th></tr>
+  <tr><td>Create a new 1 KB file</td><td>106, 92, 82, 79 ms</td><td>93, 83, 88, 75 ms</td></tr>
+  <tr><td>Rewrite one 1 KB file in place</td><td>136, 131, 119, 91 ms</td><td>131, 123, 96, 100 ms</td></tr>
+  <tr><td>Rewrite distinct 1 KB files</td><td>149, 205, 117, 99 ms</td><td>125, 124, 104, 111 ms</td></tr>
+  <tr><td>Read a 1 KB file</td><td>24, 19, 21, 22 ms</td><td>23, 22, 23, 24 ms</td></tr>
+  <tr><td>Rewrite a 512 MB file</td><td>14.2 to 16.8 s</td><td>14.1 to 19.5 s</td></tr>
+</table></div>
+<p>No measurable penalty. The variation between rounds of the same mount is larger than any difference between the two mounts, so this run cannot resolve a cost of a few milliseconds.</p>
+
+<h2 id="glossary">12. Glossary</h2>
+<div class="tablewrap"><table>
+  <tr><th>Term</th><th>Meaning</th></tr>
+  <tr><td>Staging copy</td><td>The local temporary file that holds an open file's bytes while it is being changed.</td></tr>
+  <tr><td>Flush</td><td>Saving the staging copy back to HopsFS. Happens at close and at fsync.</td></tr>
+  <tr><td>Dirty, "changed"</td><td>The staging copy has writes that are not in HopsFS yet.</td></tr>
+  <tr><td>File id</td><td>The number HopsFS gives each file. It stays with the file through renames, and a new file created at the same path gets a different one.</td></tr>
+  <tr><td>Node (<code>FileINode</code>)</td><td>The mount's in-memory object for one file. Holds the staging copy, the open handles and the fields of section 7.</td></tr>
+  <tr><td>Handle</td><td>One open of a file by a program. Several handles can share one node.</td></tr>
+  <tr><td>Another client</td><td>Anything that talks to HopsFS other than this mount process: another pod's mount, a Spark job, the Hopsworks backend.</td></tr>
+  <tr><td><code>ESTALE</code></td><td>The standard "stale file handle" error. Network filesystems use it when the file behind an open handle is gone or was replaced.</td></tr>
+  <tr><td>Staging cache</td><td>An optional cache of staging copies, so reopening a file does not download it again.</td></tr>
+  <tr><td>NameNode</td><td>The HopsFS service that holds names, ids and attributes. Stat, remove, create and rename are calls to it.</td></tr>
+</table></div>
+
+</main>
+</div>
+</body>
+</html>
