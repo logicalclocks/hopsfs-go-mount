@@ -40,6 +40,17 @@ func TestStatWithRetries(t *testing.T) {
 	assert.Equal(t, "file", attrs.Name)
 }
 
+// The mock allows one call: a second attempt fails the test.
+func TestStatDoesNotRetryEINVAL(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	hdfsAccessor := NewMockHdfsAccessor(mockCtrl)
+	hdfsAccessor.EXPECT().TryReserve().Return(true).AnyTimes()
+	ftHdfsAccessor := NewFaultTolerantHdfsAccessor(hdfsAccessor, atMost2Attempts())
+	hdfsAccessor.EXPECT().Stat("/test/file").Return(Attrs{}, syscall.EINVAL)
+	_, err := ftHdfsAccessor.Stat("/test/file")
+	assert.Equal(t, syscall.EINVAL, err)
+}
+
 // Testing retry logic for Mkdir()
 func TestMkdirWithRetries(t *testing.T) {
 	mockCtrl := gomock.NewController(t)

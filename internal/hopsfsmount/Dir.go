@@ -112,6 +112,13 @@ func (dir *DirINode) LookupInt(opName string, name string) (fs.Node, error) {
 		return nil, syscall.ENOENT
 	}
 
+	// After the child lookup: a file that exists under such a name, from a
+	// namenode that did not check a rename's new name, keeps the node its
+	// listing gave it.
+	if !hopsFSHoldsName(name) {
+		return nil, syscall.ENOENT
+	}
+
 	if dir.FileSystem.tracker.refusesNewNodes() {
 		return nil, syscall.ENOMEM
 	}
@@ -179,6 +186,9 @@ func (dir *DirINode) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fs.Node
 	if err := dir.FileSystem.checkPathChangeAllowed(Mkdir, targetPath); err != nil {
 		return nil, err
 	}
+	if err := dir.checkNewName(Mkdir, req.Name); err != nil {
+		return nil, err
+	}
 
 	if dir.FileSystem.tracker.refusesNewNodes() {
 		return nil, syscall.ENOMEM
@@ -228,6 +238,9 @@ func (dir *DirINode) Create(ctx context.Context, req *fuse.CreateRequest, resp *
 
 	targetPath := dir.AbsolutePathForChild(req.Name)
 	if err := dir.FileSystem.checkPathChangeAllowed(Create, targetPath); err != nil {
+		return nil, nil, err
+	}
+	if err := dir.checkNewName(Create, req.Name); err != nil {
 		return nil, nil, err
 	}
 	req.Mode = ComputePermissions(req.Mode)
@@ -448,6 +461,9 @@ func (srcParent *DirINode) renameInt(operationName, oldName, newName string, dst
 		return err
 	}
 	if err := srcParent.FileSystem.checkPathChangeAllowed(operationName, newPath); err != nil {
+		return err
+	}
+	if err := dstDir.checkNewName(operationName, newName); err != nil {
 		return err
 	}
 	logger.Debug("Renaming", logger.Fields{Operation: operationName, From: oldPath, To: newPath})
